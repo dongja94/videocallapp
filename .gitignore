@@ -1,0 +1,19 @@
+# secrets
+.env
+*.jks
+*.keystore
+keystore.properties
+android/app/google-services.json
+
+# dependencies / build
+node_modules/
+android/.gradle/
+android/.kotlin/
+android/build/
+android/app/build/
+android/local.properties
+.idea/
+*.iml
+
+# runtime data
+server/data/

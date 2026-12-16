@@ -1,0 +1,476 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>영상통화 웹 클라이언트</title>
+<style>
+  :root { color-scheme: dark; font-family: system-ui, sans-serif; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: #111; color: #eee; }
+  button { padding: 7px 12px; border-radius: 6px; border: 0; background: #3b6ef5; color: #fff; cursor: pointer; }
+  button.red { background: #d93838; } button.green { background: #2e9d4f; } button.gray { background: #444; }
+  input { padding: 8px; border-radius: 6px; border: 1px solid #444; background: #222; color: #eee; }
+  .hidden { display: none !important; }
+  #login { max-width: 360px; margin: 80px auto; display: flex; flex-direction: column; gap: 8px; }
+  #app { display: flex; height: 100vh; }
+  #side { width: 300px; border-right: 1px solid #222; overflow-y: auto; padding: 12px; }
+  #side h3 { margin: 16px 0 6px; font-size: 13px; color: #9ab; display: flex; justify-content: space-between; align-items: center; }
+  .item { padding: 8px; border-radius: 6px; cursor: pointer; display: flex; gap: 8px; align-items: center; }
+  .item:hover, .item.sel { background: #222; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: #555; flex: none; }
+  .dot.on { background: #2e9d4f; }
+  .grow { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .badge { background: #d93838; border-radius: 10px; padding: 1px 7px; font-size: 12px; }
+  .sub { color: #889; font-size: 12px; }
+  #main { flex: 1; display: flex; flex-direction: column; }
+  #chatHead { padding: 10px 14px; border-bottom: 1px solid #222; display: flex; gap: 8px; align-items: center; }
+  #callBanner { padding: 8px 14px; background: #1d3b26; display: flex; gap: 8px; align-items: center; }
+  #msgs { flex: 1; overflow-y: auto; padding: 14px; display: flex; flex-direction: column; gap: 6px; }
+  .msg { max-width: 70%; padding: 7px 10px; border-radius: 10px; background: #2a2d33; align-self: flex-start; white-space: pre-wrap; word-break: break-word; }
+  .msg.mine { background: #3b6ef5; align-self: flex-end; }
+  .msg.system { background: none; color: #889; align-self: center; font-size: 13px; }
+  .msg .who { font-size: 12px; color: #9ab; margin-bottom: 2px; }
+  #composer { display: flex; gap: 8px; padding: 10px; border-top: 1px solid #222; }
+  #composer input { flex: 1; }
+  #status { position: fixed; bottom: 8px; left: 8px; color: #9ab; font-size: 12px; }
+  #ring { position: fixed; top: 16px; left: 50%; transform: translateX(-50%); background: #1d3b26; padding: 12px 16px; border-radius: 10px; display: flex; gap: 10px; align-items: center; z-index: 10; }
+  #call { position: fixed; inset: 0; background: #000; display: flex; flex-direction: column; z-index: 5; }
+  #tiles { flex: 1; display: grid; gap: 4px; padding: 4px; }
+  .tile { position: relative; background: #1a1c20; border-radius: 6px; overflow: hidden; display: flex; align-items: center; justify-content: center; }
+  .tile video { width: 100%; height: 100%; object-fit: cover; }
+  .tile .label { position: absolute; left: 8px; bottom: 6px; background: #0008; padding: 2px 8px; border-radius: 4px; font-size: 13px; }
+  .tile .avatar { font-size: 42px; font-weight: bold; }
+  #callBar { display: flex; gap: 8px; justify-content: center; padding: 12px; }
+  dialog { background: #1a1c20; color: #eee; border: 1px solid #333; border-radius: 10px; }
+</style>
+</head>
+<body>
+<section id="login">
+  <h2>영상통화 웹 클라이언트</h2>
+  <input id="userId" placeholder="아이디" maxlength="20" autocomplete="username">
+  <input id="password" type="password" placeholder="비밀번호 (8자 이상)" autocomplete="current-password">
+  <input id="displayName" placeholder="이름 (가입 시)" maxlength="20">
+  <button id="loginBtn">로그인</button>
+  <button class="gray" id="signupBtn">회원가입</button>
+  <div id="loginMsg" class="sub"></div>
+</section>
+
+<section id="app" class="hidden">
+  <aside id="side">
+    <div><b id="meName"></b> <span class="sub" id="meId"></span> <button class="gray" id="logoutBtn" style="float:right">로그아웃</button></div>
+    <h3>친구 <button class="gray" id="addContactBtn">+ 추가</button></h3>
+    <div id="contacts"></div>
+    <h3>대화방 <button class="gray" id="newRoomBtn">+ 단체방</button></h3>
+    <div id="rooms"></div>
+  </aside>
+  <main id="main">
+    <div id="chatHead"><b class="grow" id="roomTitle">대화방을 선택하세요</b>
+      <span id="roomActions" class="hidden">
+        <button class="green" id="voiceBtn">음성통화</button>
+        <button class="green" id="videoBtn">영상통화</button>
+        <button class="gray" id="inviteBtn">초대</button>
+        <button class="gray" id="leaveRoomBtn">나가기</button>
+      </span>
+    </div>
+    <div id="callBanner" class="hidden"><span class="grow" id="callBannerText"></span><button class="green" id="joinCallBtn">참여</button></div>
+    <div id="msgs"></div>
+    <div id="composer" class="hidden"><input id="msgInput" placeholder="메시지 입력" maxlength="2000"><button id="sendBtn">보내기</button></div>
+  </main>
+</section>
+
+<div id="ring" class="hidden"><span id="ringText"></span><button class="green" id="acceptBtn">받기</button><button class="red" id="declineBtn">거절</button></div>
+
+<section id="call" class="hidden">
+  <div id="tiles"></div>
+  <div id="callBar">
+    <span id="callInfo" class="sub" style="align-self:center"></span>
+    <button class="gray" id="muteBtn">마이크 끄기</button>
+    <button class="gray" id="camBtn">카메라 끄기</button>
+    <button class="red" id="hangupBtn">나가기</button>
+  </div>
+</section>
+
+<dialog id="pick"><form method="dialog">
+  <div id="pickTitle" style="margin-bottom:8px"></div>
+  <input id="pickName" placeholder="방 이름 (선택)" style="width:100%;margin-bottom:8px">
+  <div id="pickList"></div>
+  <div style="margin-top:10px;text-align:right"><button value="cancel" class="gray">취소</button> <button value="ok">확인</button></div>
+</form></dialog>
+
+<div id="status"></div>
+<script>
+const $ = (id) => document.getElementById(id);
+const show = (id, on) => $(id).classList.toggle('hidden', !on);
+const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const setStatus = (t) => ($('status').textContent = t);
+
+const S = {
+  token: localStorage.getItem('token'), me: null, ws: null, iceServers: [],
+  contacts: [], rooms: new Map(), messages: new Map(), current: null,
+  ring: null, call: null, local: null, peers: new Map(),
+};
+window.S = S; // 자동 테스트용
+
+// ------------------------------------------------------------ API
+async function api(method, url, body) {
+  const res = await fetch(url, {
+    method, headers: { 'content-type': 'application/json', ...(S.token ? { authorization: 'Bearer ' + S.token } : {}) },
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.message || data.error || res.status);
+  return data;
+}
+
+async function auth(path) {
+  try {
+    const data = await api('POST', path, { userId: $('userId').value.trim(), password: $('password').value, name: $('displayName').value.trim() });
+    S.token = data.token; localStorage.setItem('token', S.token); connect();
+  } catch (e) { $('loginMsg').textContent = e.message; }
+}
+$('loginBtn').onclick = () => auth('/api/login');
+$('signupBtn').onclick = () => auth('/api/signup');
+$('logoutBtn').onclick = async () => {
+  await api('POST', '/api/logout').catch(() => {});
+  S.token = null; localStorage.removeItem('token'); S.me = null; S.ws && S.ws.close();
+};
+
+// ------------------------------------------------------------ WebSocket
+function connect() {
+  const ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws');
+  S.ws = ws;
+  ws.onopen = () => ws.send(JSON.stringify({ type: 'auth', token: S.token }));
+  ws.onmessage = (e) => onWs(JSON.parse(e.data)).catch((err) => console.error(err));
+  ws.onclose = () => {
+    endCall(null);
+    if (S.ws !== ws) return;
+    if (S.me && S.token) { setStatus('연결 끊김 - 재연결 중'); setTimeout(connect, 2000); return; }
+    show('app', false); show('login', true);
+  };
+}
+const send = (m) => S.ws && S.ws.readyState === 1 && S.ws.send(JSON.stringify(m));
+
+async function onWs(m) {
+  switch (m.type) {
+    case 'registered':
+      S.me = { id: m.id, name: m.name }; S.iceServers = m.iceServers || [];
+      $('meName').textContent = m.name; $('meId').textContent = '@' + m.id;
+      show('login', false); show('app', true); setStatus('접속됨');
+      await refresh();
+      break;
+    case 'error':
+      if (m.code === 'auth_failed') { S.token = null; S.me = null; localStorage.removeItem('token'); $('loginMsg').textContent = '다시 로그인하세요'; }
+      else if (m.code === 'replaced') { S.me = null; alert('다른 기기에서 로그인되었습니다'); }
+      else setStatus('오류: ' + (m.message || m.code));
+      break;
+    case 'presence': {
+      const c = S.contacts.find((c) => c.id === m.id); if (c) { c.online = m.online; renderContacts(); }
+      break;
+    }
+    case 'room': S.rooms.set(m.room.id, m.room); renderRooms(); if (S.current === m.room.id) renderChatHead(); break;
+    case 'room-removed': S.rooms.delete(m.roomId); if (S.current === m.roomId) openRoom(null); renderRooms(); break;
+    case 'message': onMessage(m.message); break;
+    case 'call-state': {
+      const r = S.rooms.get(m.roomId); if (r) { r.activeCall = m.call; renderRooms(); if (S.current === r.id) renderChatHead(); }
+      break;
+    }
+    case 'call-ring':
+      if (S.call || S.ring) return;
+      S.ring = m;
+      $('ringText').textContent = m.isGroup ? `${m.roomName} · ${m.fromName}님의 ${m.callType === 'video' ? '영상' : '음성'}통화` : `${m.fromName}님의 ${m.callType === 'video' ? '영상' : '음성'}통화`;
+      show('ring', true);
+      break;
+    case 'call-joined': await onCallJoined(m); break;
+    case 'call-peer-joined': if (S.call && S.call.roomId === m.roomId) addTile(m.user.id, m.user.name); break;
+    case 'call-peer-left': if (S.call && S.call.roomId === m.roomId) removePeer(m.userId); break;
+    case 'call-ended':
+      if (S.ring && S.ring.roomId === m.roomId) { S.ring = null; show('ring', false); }
+      if (S.call && S.call.roomId === m.roomId) endCall(reasonText(m.reason));
+      break;
+    case 'rtc': await onRtc(m); break;
+  }
+}
+
+function reasonText(r) {
+  return { ended: '통화가 종료되었습니다', declined: '상대방이 받지 않았습니다', no_answer: '응답이 없습니다', full: '통화 인원이 가득 찼습니다', not_found: '종료된 통화입니다' }[r] || '통화가 종료되었습니다';
+}
+
+// ------------------------------------------------------------ 친구/대화방/메시지
+async function refresh() {
+  const [c, r] = await Promise.all([api('GET', '/api/contacts'), api('GET', '/api/rooms')]);
+  S.contacts = c.contacts; S.rooms = new Map(r.rooms.map((x) => [x.id, x]));
+  renderContacts(); renderRooms();
+  if (S.current && S.rooms.has(S.current)) openRoom(S.current);
+}
+
+function renderContacts() {
+  $('contacts').innerHTML = S.contacts.length ? '' : '<div class="sub">친구를 추가하세요</div>';
+  for (const c of S.contacts) {
+    const d = document.createElement('div'); d.className = 'item';
+    d.innerHTML = `<span class="dot ${c.online ? 'on' : ''}"></span><span class="grow">${esc(c.name)} <span class="sub">@${esc(c.id)}</span></span>`;
+    d.onclick = () => openDirect(c.id);
+    $('contacts').append(d);
+  }
+}
+
+function renderRooms() {
+  const rooms = [...S.rooms.values()].sort((a, b) => (b.lastMessage?.id || 0) - (a.lastMessage?.id || 0) || b.id - a.id);
+  $('rooms').innerHTML = rooms.length ? '' : '<div class="sub">대화방이 없습니다</div>';
+  for (const r of rooms) {
+    const d = document.createElement('div'); d.className = 'item' + (r.id === S.current ? ' sel' : '');
+    const last = r.lastMessage ? esc(r.lastMessage.body) : '';
+    d.innerHTML = `<span class="grow">${r.activeCall ? '📞 ' : ''}${esc(r.name)}${r.isGroup ? ` <span class="sub">${r.members.length}</span>` : ''}<br><span class="sub">${last}</span></span>${r.unread ? `<span class="badge">${r.unread}</span>` : ''}`;
+    d.onclick = () => openRoom(r.id);
+    $('rooms').append(d);
+  }
+}
+
+async function openDirect(userId) {
+  const { room } = await api('POST', '/api/rooms', { members: [userId] });
+  S.rooms.set(room.id, room); openRoom(room.id);
+}
+
+async function openRoom(id) {
+  S.current = id;
+  show('roomActions', !!id); show('composer', !!id);
+  if (!id) { $('roomTitle').textContent = '대화방을 선택하세요'; $('msgs').innerHTML = ''; show('callBanner', false); renderRooms(); return; }
+  renderChatHead();
+  const { messages } = await api('GET', `/api/rooms/${id}/messages?limit=100`);
+  S.messages.set(id, messages);
+  renderMessages(); markRead();
+}
+
+function renderChatHead() {
+  const r = S.rooms.get(S.current); if (!r) return;
+  $('roomTitle').textContent = r.isGroup ? `${r.name} (${r.members.length})` : r.name;
+  show('inviteBtn', r.isGroup); show('leaveRoomBtn', r.isGroup);
+  const inThis = S.call && S.call.roomId === r.id;
+  show('callBanner', !!r.activeCall && !inThis);
+  if (r.activeCall) $('callBannerText').textContent = `${r.activeCall.callType === 'video' ? '영상' : '음성'}통화 중 · ${r.activeCall.participants.length}명`;
+  renderRooms();
+}
+
+function renderMessages() {
+  const list = S.messages.get(S.current) || [];
+  $('msgs').innerHTML = '';
+  const r = S.rooms.get(S.current);
+  for (const m of list) {
+    const d = document.createElement('div');
+    if (m.kind === 'system') { d.className = 'msg system'; d.textContent = m.body; }
+    else {
+      const mine = m.senderId === S.me.id;
+      d.className = 'msg' + (mine ? ' mine' : '');
+      d.innerHTML = (!mine && r && r.isGroup ? `<div class="who">${esc(m.senderName || m.senderId)}</div>` : '') + esc(m.body);
+    }
+    $('msgs').append(d);
+  }
+  $('msgs').scrollTop = $('msgs').scrollHeight;
+}
+
+function onMessage(msg) {
+  const list = S.messages.get(msg.roomId);
+  if (list && !list.some((x) => x.id === msg.id)) list.push(msg);
+  const r = S.rooms.get(msg.roomId);
+  if (r) {
+    r.lastMessage = msg;
+    if (msg.roomId !== S.current && msg.senderId !== S.me.id) r.unread = (r.unread || 0) + 1;
+  } else refresh();
+  renderRooms();
+  if (msg.roomId === S.current) { renderMessages(); markRead(); }
+}
+
+function markRead() {
+  const list = S.messages.get(S.current) || []; const r = S.rooms.get(S.current);
+  if (!list.length || !r) return;
+  r.unread = 0; renderRooms();
+  api('POST', `/api/rooms/${S.current}/read`, { messageId: list[list.length - 1].id }).catch(() => {});
+}
+
+function sendMessage(roomId, body) {
+  if (!body.trim()) return;
+  send({ type: 'msg', roomId, body, clientId: 'w' + Date.now() });
+}
+$('sendBtn').onclick = () => { sendMessage(S.current, $('msgInput').value); $('msgInput').value = ''; };
+$('msgInput').onkeydown = (e) => { if (e.key === 'Enter' && !e.isComposing) $('sendBtn').click(); };
+
+$('addContactBtn').onclick = async () => {
+  const id = prompt('추가할 친구의 아이디'); if (!id) return;
+  try { const { contact } = await api('POST', '/api/contacts', { userId: id }); S.contacts.push(contact); renderContacts(); }
+  catch (e) { alert(e.message); }
+};
+
+function pickContacts(title, exclude, withName) {
+  return new Promise((resolve) => {
+    $('pickTitle').textContent = title; show('pickName', withName); $('pickName').value = '';
+    $('pickList').innerHTML = '';
+    for (const c of S.contacts.filter((c) => !exclude.includes(c.id))) {
+      $('pickList').insertAdjacentHTML('beforeend', `<label class="item"><input type="checkbox" value="${esc(c.id)}"> ${esc(c.name)} <span class="sub">@${esc(c.id)}</span></label>`);
+    }
+    $('pick').onclose = () => resolve($('pick').returnValue === 'ok'
+      ? { ids: [...$('pickList').querySelectorAll('input:checked')].map((i) => i.value), name: $('pickName').value.trim() } : null);
+    $('pick').showModal();
+  });
+}
+$('newRoomBtn').onclick = async () => {
+  const r = await pickContacts('단체방 만들기 (친구 선택)', [], true); if (!r || !r.ids.length) return;
+  try { const { room } = await api('POST', '/api/rooms', { members: r.ids, name: r.name, group: true }); S.rooms.set(room.id, room); openRoom(room.id); }
+  catch (e) { alert(e.message); }
+};
+$('inviteBtn').onclick = async () => {
+  const room = S.rooms.get(S.current);
+  const r = await pickContacts('초대할 친구 선택', room.members.map((m) => m.id), false); if (!r || !r.ids.length) return;
+  try { await api('POST', `/api/rooms/${room.id}/invite`, { userIds: r.ids }); } catch (e) { alert(e.message); }
+};
+$('leaveRoomBtn').onclick = async () => {
+  if (!confirm('대화방을 나갈까요?')) return;
+  await api('POST', `/api/rooms/${S.current}/leave`).catch((e) => alert(e.message));
+};
+
+// ------------------------------------------------------------ 다자간 통화 (메시)
+async function getLocal(video) {
+  S.local = await navigator.mediaDevices.getUserMedia({ audio: true, video });
+}
+
+async function startCall(roomId, callType) {
+  if (S.call) return;
+  const video = callType === 'video';
+  S.call = { roomId, callType, video };
+  try { await getLocal(video); } catch (e) { S.call = null; alert('카메라/마이크를 열 수 없습니다: ' + e.message); return; }
+  openCallUi();
+  send({ type: 'call-start', roomId, callType });
+}
+
+async function joinCall(roomId, callType) {
+  if (S.call) return;
+  const video = callType === 'video';
+  S.call = { roomId, callType, video };
+  try { await getLocal(video); } catch (e) { S.call = null; alert('카메라/마이크를 열 수 없습니다: ' + e.message); send({ type: 'call-decline', roomId }); return; }
+  openCallUi();
+  send({ type: 'call-join', roomId });
+}
+window.startCall = startCall; window.joinCall = joinCall;
+
+$('voiceBtn').onclick = () => startCall(S.current, 'audio');
+$('videoBtn').onclick = () => startCall(S.current, 'video');
+$('joinCallBtn').onclick = () => { const r = S.rooms.get(S.current); if (r?.activeCall) joinCall(r.id, r.activeCall.callType); };
+$('acceptBtn').onclick = () => { const r = S.ring; S.ring = null; show('ring', false); joinCall(r.roomId, r.callType); };
+$('declineBtn').onclick = () => { send({ type: 'call-decline', roomId: S.ring.roomId }); S.ring = null; show('ring', false); };
+$('hangupBtn').onclick = () => { if (S.call) send({ type: 'call-leave', roomId: S.call.roomId }); endCall('통화에서 나갔습니다'); };
+$('muteBtn').onclick = () => toggleTrack('audio', $('muteBtn'), '마이크');
+$('camBtn').onclick = () => toggleTrack('video', $('camBtn'), '카메라');
+
+function toggleTrack(kind, btn, label) {
+  const ts = S.local ? S.local.getTracks().filter((t) => t.kind === kind) : [];
+  const on = !(ts[0] && ts[0].enabled); ts.forEach((t) => (t.enabled = on));
+  btn.textContent = `${label} ${on ? '끄기' : '켜기'}`;
+}
+
+function openCallUi() {
+  $('tiles').innerHTML = ''; show('call', true); show('camBtn', S.call.video);
+  addTile(S.me.id, S.me.name + ' (나)', S.local);
+  updateCallInfo();
+}
+
+function addTile(id, name, stream) {
+  let t = document.getElementById('tile-' + id);
+  if (!t) {
+    t = document.createElement('div'); t.className = 'tile'; t.id = 'tile-' + id;
+    t.innerHTML = `<span class="avatar">${esc(name[0] || '?')}</span><video autoplay playsinline ${id === S.me.id ? 'muted style="transform:scaleX(-1)"' : ''}></video><span class="label">${esc(name)}</span>`;
+    $('tiles').append(t); layoutTiles();
+  }
+  if (stream) {
+    const v = t.querySelector('video'); v.srcObject = stream;
+    v.classList.toggle('hidden', !S.call.video);
+    t.querySelector('.avatar').classList.toggle('hidden', S.call.video);
+  }
+  updateCallInfo();
+}
+
+function layoutTiles() {
+  const n = $('tiles').children.length;
+  const cols = n <= 1 ? 1 : n <= 4 ? 2 : 3;
+  $('tiles').style.gridTemplateColumns = `repeat(${cols}, 1fr)`;
+}
+
+function updateCallInfo() {
+  if (!S.call) return;
+  const n = $('tiles').children.length;
+  $('callInfo').textContent = n <= 1 ? '상대방을 기다리는 중...' : `${n}명 통화 중`;
+}
+
+function createPeer(id, name) {
+  const pc = new RTCPeerConnection({ iceServers: S.iceServers });
+  const peer = { id, name, pc, pendingIce: [], remoteSet: false };
+  S.peers.set(id, peer);
+  for (const t of S.local.getTracks()) pc.addTrack(t, S.local);
+  pc.onicecandidate = (e) => {
+    if (e.candidate && e.candidate.candidate) send({ type: 'rtc', roomId: S.call.roomId, to: id, kind: 'ice', candidate: e.candidate.toJSON() });
+  };
+  pc.ontrack = (e) => addTile(id, name, e.streams[0] || new MediaStream([e.track]));
+  pc.onconnectionstatechange = () => {
+    const t = document.getElementById('tile-' + id);
+    if (t) t.querySelector('.label').textContent = name + (pc.connectionState === 'connected' ? '' : ` (${pc.connectionState})`);
+  };
+  addTile(id, name);
+  return peer;
+}
+
+async function onCallJoined(m) {
+  if (!S.call || S.call.roomId !== m.roomId) return;
+  S.call.callType = m.callType;
+  // 새로 들어온 쪽이 기존 참가자 각각에게 offer
+  for (const p of m.participants) {
+    const peer = createPeer(p.id, p.name);
+    const offer = await peer.pc.createOffer();
+    await peer.pc.setLocalDescription(offer);
+    send({ type: 'rtc', roomId: m.roomId, to: p.id, kind: 'offer', sdp: offer.sdp });
+  }
+}
+
+async function onRtc(m) {
+  if (!S.call || S.call.roomId !== m.roomId) return;
+  let peer = S.peers.get(m.from);
+  if (m.kind === 'offer') {
+    if (!peer) {
+      const name = S.rooms.get(m.roomId)?.members.find((x) => x.id === m.from)?.name || m.from;
+      peer = createPeer(m.from, name);
+    }
+    await peer.pc.setRemoteDescription({ type: 'offer', sdp: m.sdp });
+    peer.remoteSet = true; await flushIce(peer);
+    const answer = await peer.pc.createAnswer();
+    await peer.pc.setLocalDescription(answer);
+    send({ type: 'rtc', roomId: m.roomId, to: m.from, kind: 'answer', sdp: answer.sdp });
+  } else if (m.kind === 'answer' && peer) {
+    await peer.pc.setRemoteDescription({ type: 'answer', sdp: m.sdp });
+    peer.remoteSet = true; await flushIce(peer);
+  } else if (m.kind === 'ice') {
+    // offer 가 같은 연결로 먼저 도착하므로 peer 가 없을 때의 후보는 무시해도 된다
+    if (peer && peer.remoteSet) await peer.pc.addIceCandidate(m.candidate).catch(() => {});
+    else if (peer) peer.pendingIce.push(m.candidate);
+  }
+}
+
+async function flushIce(peer) {
+  for (const c of peer.pendingIce.splice(0)) await peer.pc.addIceCandidate(c).catch(() => {});
+}
+
+function removePeer(id) {
+  const p = S.peers.get(id); if (p) { p.pc.close(); S.peers.delete(id); }
+  document.getElementById('tile-' + id)?.remove(); layoutTiles(); updateCallInfo();
+}
+
+function endCall(reason) {
+  if (!S.call) return;
+  for (const id of [...S.peers.keys()]) removePeer(id);
+  if (S.local) { S.local.getTracks().forEach((t) => t.stop()); S.local = null; }
+  S.call = null; show('call', false);
+  $('muteBtn').textContent = '마이크 끄기'; $('camBtn').textContent = '카메라 끄기';
+  if (reason) setStatus(reason);
+  if (S.current) renderChatHead();
+}
+
+if (S.token) connect();
+</script>
+</body>
+</html>

@@ -1,0 +1,26 @@
+# 서버 배포용: 시그널링 서버 + coturn(TURN) 서버
+# 1) .env.example 을 .env 로 복사하고 PUBLIC_IP, TURN_SECRET 을 채운다
+# 2) docker compose up -d
+# 방화벽: TCP 8080, TCP/UDP 3478, UDP 49160-49200 을 열어야 한다.
+services:
+  signaling:
+    build: ./server
+    ports:
+      - "8080:8080"
+    environment:
+      TURN_URLS: "turn:${PUBLIC_IP}:3478?transport=udp,turn:${PUBLIC_IP}:3478?transport=tcp"
+      TURN_SECRET: "${TURN_SECRET}"
+      FCM_SERVICE_ACCOUNT_B64: "${FCM_SERVICE_ACCOUNT_B64:-}"
+    restart: unless-stopped
+
+  coturn:
+    image: coturn/coturn:4.6
+    network_mode: host
+    volumes:
+      - ./turnserver.conf:/etc/coturn/turnserver.conf:ro
+    command:
+      - "-c"
+      - "/etc/coturn/turnserver.conf"
+      - "--external-ip=${PUBLIC_IP}"
+      - "--static-auth-secret=${TURN_SECRET}"
+    restart: unless-stopped

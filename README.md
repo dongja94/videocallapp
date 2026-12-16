@@ -1,0 +1,163 @@
+# 영상통화 앱 (Android + 시그널링 서버)
+
+WebRTC 기반 다자간 음성/영상통화와 채팅. 가입자 아이디로 친구를 추가하고 1:1 또는 단체 대화방에서 메시지, 음성통화, 영상통화를 합니다.
+음성과 영상은 기기끼리 P2P(메시 방식: 참가자마다 서로 직접 연결)로 오가고, 서버는 메시지 저장과 연결 정보(SDP/ICE) 중계만 합니다.
+
+```
+android/     Android 앱 (Kotlin, Jetpack Compose, WebRTC)
+server/      Node.js 서버 (회원가입/로그인 API + 시그널링) + 브라우저 테스트 클라이언트
+deploy/      운영 서버(chat.begentgroup.com) 배포 설정 (docker-compose, nginx)
+docker-compose.yml, turnserver.conf, .env.example   TURN 포함 범용 배포 예시
+```
+
+## 운영 서버: https://chat.begentgroup.com
+
+| 항목 | 내용 |
+|---|---|
+| 서버 | `ssh guest` (Ubuntu 22.04, 사설 IP 192.168.0.24, 공유기에서 80/443 포워딩) |
+| 서비스 | Docker 컨테이너 `videocall` (`/opt/videocall/deploy/docker-compose.yml`), `127.0.0.1:8090`에만 공개 |
+| TURN | Docker 컨테이너 `coturn` (host 네트워크). 3478 TCP/UDP, 중계 49160-49200/UDP. 공유기와 ufw에서 포트 개방 |
+| 비밀값 | `/opt/videocall/deploy/.env` (root만 읽기 가능): `TURN_SECRET`, `PUBLIC_IP`, `PRIVATE_IP`, `FCM_SERVICE_ACCOUNT_B64`(푸시용 Firebase 서비스 계정 키) |
+| IP 자동 반영 | systemd 타이머 `videocall-ip.timer`가 5분마다 `update-ip.sh` 실행. 공인 IP나 사설 IP가 바뀌면 `.env`를 갱신하고 coturn을 다시 만듦. coturn이 꺼져 있으면 다시 켬. 로그: `journalctl -t videocall-ip` |
+| nginx | `/etc/nginx/sites-available/chat.begentgroup.com`: 443 TLS 처리 후 8090으로 전달, 80은 https로 리다이렉트 |
+| 인증서 | Let's Encrypt (certbot webroot `/var/www/chat.begentgroup.com`), 자동 갱신 후 nginx reload |
+| DB | SQLite, Docker 볼륨 `deploy_videocall-data` 안의 `/data/videocall.db` |
+| 로그 | `sudo docker logs -f videocall`, `sudo docker logs -f coturn` |
+
+서버 코드를 고친 뒤 다시 배포하는 방법:
+
+```bash
+# 로컬(프로젝트 루트)에서
+tar -cz --exclude=node_modules --exclude=data --exclude=test server deploy | ssh guest 'sudo tar -xz -C /opt/videocall'
+ssh guest 'cd /opt/videocall/deploy && sudo docker compose up -d --build'
+```
+
+### API
+
+| 메서드 | 경로 | 내용 |
+|---|---|---|
+| POST | `/api/signup` | `{userId, password, name}` → `{token, user}` |
+| POST | `/api/login` | `{userId, password}` → `{token, user}` |
+| POST | `/api/logout` | 헤더 `Authorization: Bearer <token>` |
+| GET | `/api/me` | → `{user}` |
+| POST | `/api/me` | `{name}` → `{user}` 표시 이름 변경. 친구와 대화 상대에게 `profile` 이벤트와 갱신된 방 정보를 보냄 |
+| POST | `/api/me/password` | `{currentPassword, newPassword}` 비밀번호 변경. 지금 기기의 로그인만 남기고 다른 기기는 로그아웃 |
+| GET / POST | `/api/contacts` | 친구 목록 / `{userId}`로 친구 추가 |
+| DELETE | `/api/contacts/:id` | 친구 삭제 |
+| GET / POST | `/api/rooms` | 내 대화방 목록 / `{members:[id...], name?, group?}`로 방 만들기(1:1 방은 같은 상대면 기존 방 재사용) |
+| GET | `/api/rooms/:id` | 방 정보(멤버, 마지막 메시지, 안 읽은 수, 진행 중인 통화) |
+| POST | `/api/rooms/:id/invite`, `/leave`, `/read` | 초대 `{userIds}`, 나가기, 읽음 표시 `{messageId}` |
+| POST | `/api/rooms/:id/decline-call` | 수신 거절 (알림의 거절 버튼, 서버에 연결되지 않은 상태에서도 동작) |
+| POST | `/api/push/register`, `/api/push/unregister` | FCM 기기 토큰 등록/해제 `{token}`. 토큰은 로그인 세션에 묶여 로그아웃하면 함께 지워짐 |
+| GET | `/api/rooms/:id/messages?before=&limit=` | 메시지 이전 페이지 조회(최대 100) |
+| WS | `/ws` | 첫 메시지 `{type:'auth', token}` 이후 실시간 이벤트 |
+
+`/api/signup`, `/api/login`을 뺀 모든 API는 헤더 `Authorization: Bearer <token>`이 필요합니다.
+
+WebSocket 메시지:
+
+- 클라이언트 → 서버: `auth {token, foreground}`, `app-state {foreground}`, `msg {roomId, body, clientId}`, `call-start {roomId, video}`, `call-join`, `call-decline`, `call-leave {roomId}`, `rtc {roomId, to, kind: offer|answer|ice, ...}`
+- 서버 → 클라이언트: `registered`, `presence`, `profile {user}`, `message`, `room`, `room-removed`, `call-ring`, `call-joined {participants}`, `call-peer-joined`, `call-peer-left`, `call-ended {reason}`, `call-state`, `rtc`, `error`
+- 그룹 통화는 새로 들어온 참가자가 이미 있는 참가자 각각에게 offer를 보냅니다. `rtc`는 같은 통화의 참가자끼리만 전달됩니다.
+
+- 아이디: 영문 소문자, 숫자, `_` 4~20자. 비밀번호: 8자 이상(scrypt 해시로 저장). 세션 토큰 유효기간은 180일
+- 로그인과 가입 시도는 IP당 10분에 20회로 제한합니다.
+- 같은 계정으로 다른 기기에서 로그인하면 기존 기기의 연결이 끊깁니다.
+
+## 1. 서버 실행 (로컬)
+
+```bash
+cd server
+npm install
+npm start          # ws://<PC IP>:8080
+npm test           # 프로토콜 스모크 테스트
+```
+
+브라우저에서 `http://localhost:8080`(운영: `https://chat.begentgroup.com`)을 열면 웹 테스트 클라이언트로 앱과 채팅하고 통화할 수 있습니다.
+브라우저는 보안 정책 때문에 `localhost` 또는 `https`에서만 카메라와 마이크를 쓸 수 있습니다.
+
+## 2. 앱 빌드 및 설치
+
+Android Studio에서 `android/` 폴더를 열고 실행합니다. 명령줄로 빌드하려면 다음과 같이 합니다.
+
+```bash
+cd android
+./gradlew assembleDebug      # 결과: app/build/outputs/apk/debug/app-debug.apk
+adb install -r app/build/outputs/apk/debug/app-debug.apk
+```
+
+앱은 `https://chat.begentgroup.com`(WebSocket은 `wss://chat.begentgroup.com/ws`)에 접속합니다.
+다른 서버를 쓰려면 `android/app/build.gradle.kts`의 `SERVER_URL`과 `WS_URL`을 바꾸세요.
+
+회원가입이나 로그인을 하면 **친구** 탭과 **대화** 탭이 나옵니다.
+
+- 친구 탭: 아이디로 친구 추가(+ 버튼), 길게 눌러 삭제. 친구를 누르면 1:1 대화방이 열립니다.
+- 대화 탭: 대화방 목록(마지막 메시지, 안 읽은 수, 통화 중 표시). "단체방 만들기"로 여러 친구를 골라 단체방을 만듭니다.
+- 대화방: 메시지 전송, 위로 스크롤하면 이전 메시지 로드. 오른쪽 위 📞/🎥로 방 전체에 음성/영상통화를 겁니다. 메뉴에서 초대, 나가기.
+- 통화 중인 방에는 "참여" 배너가 보여 나중에 들어갈 수 있습니다. 통화가 끝나면 방에 "영상통화가 종료되었습니다 (01:23)" 같은 기록이 남습니다.
+로그인 정보가 저장되어 앱을 다시 열면 자동으로 로그인되고, 네트워크가 끊기면 자동으로 재연결합니다.
+
+## 3. 푸시 알림 (앱이 꺼져 있을 때 전화/메시지 받기)
+
+Firebase Cloud Messaging(FCM)을 씁니다. 서버는 앱이 꺼져 있거나(연결 없음) 백그라운드에 있는 사용자에게만 푸시를 보냅니다.
+
+| 푸시 | 앱 동작 |
+|---|---|
+| `message` | 대화방별 메시지 알림 (최근 8개를 이어 붙임). 누르면 그 대화방이 열림 |
+| `call` | 전화 알림(CallStyle, 벨소리 반복, 잠금 화면에서는 전체 화면). 받기/거절 버튼 |
+| `call-cancel` | 다른 곳에서 받음/거절/통화 종료 시 전화 알림 제거. 놓친 전화면 부재중 알림 |
+
+- 삼성 등 일부 기기는 백그라운드 앱을 10초쯤 뒤에 얼려서 WebSocket 으로는 전화를 받을 수 없습니다. 우선순위가 높은 FCM 메시지는 얼어 있는 앱도 깨웁니다.
+- 메시지 내용은 FCM(Google 서버)을 거쳐 전달됩니다. 종단간 암호화는 아닙니다.
+- 앱은 전화가 오거나 통화 중일 때만 잠금 화면 위에 표시됩니다.
+
+### Firebase 설정
+
+1. [Firebase 콘솔](https://console.firebase.google.com)에서 프로젝트를 만듭니다 (Google Analytics는 꺼도 됨).
+2. 프로젝트에 Android 앱을 추가합니다. 패키지 이름은 `com.example.videocall`(`android/app/build.gradle.kts`의 `applicationId`)입니다.
+   받은 `google-services.json`을 `android/app/`에 두고 앱을 다시 빌드합니다. 파일이 없으면 푸시 없이 빌드되고 홈 화면에 안내가 나옵니다.
+3. 프로젝트 설정 → 서비스 계정 → "새 비공개 키 생성"으로 서비스 계정 키(JSON)를 받습니다. **이 키는 비밀입니다.** 저장소에 넣지 마세요.
+4. 서버의 `.env`에 base64로 넣고 컨테이너를 다시 만듭니다.
+
+```bash
+# 키 파일을 서버로 복사(본인만 읽기 가능) -> .env 에 base64 로 저장 -> 임시 파일 삭제 -> 컨테이너 다시 만들기
+ssh guest 'umask 077; cat > /tmp/fcm.json' < service-account.json
+ssh guest 'sudo sh -c "cd /opt/videocall/deploy && sed -i /^FCM_SERVICE_ACCOUNT_B64=/d .env && echo FCM_SERVICE_ACCOUNT_B64=$(base64 -w0 /tmp/fcm.json) >> .env && docker compose up -d videocall"; rm -f /tmp/fcm.json'
+curl -s https://chat.begentgroup.com/health     # "push":true 이면 켜짐
+```
+
+## 4. 인터넷 서비스로 배포 (TURN 포함)
+
+서로 다른 네트워크(LTE와 Wi-Fi 등)에 있는 기기를 연결하려면 TURN 서버가 필요합니다.
+
+```bash
+cp .env.example .env        # PUBLIC_IP, TURN_SECRET 입력
+docker compose up -d
+```
+
+- 방화벽에서 TCP 8080, TCP/UDP 3478, UDP 49160-49200 포트를 엽니다.
+- 서버가 접속한 사용자마다 시간 제한이 있는 TURN 자격증명을 발급합니다(coturn `use-auth-secret`).
+- 실제 서비스에서는 Nginx 등으로 TLS를 붙여 `wss://`를 사용하고, `AndroidManifest.xml`의 `usesCleartextTraffic`을 `false`로 바꾸세요.
+
+## 기능
+
+- 회원가입과 로그인(아이디/비밀번호), 자동 로그인
+- 친구(주소록): 아이디로 추가/삭제, 친구의 접속 상태 표시
+- 대화방: 1:1 방과 단체방(최대 50명), 초대, 나가기, 메시지 저장(최대 2000자), 안 읽은 수, 이전 메시지 페이지 조회
+- 다자간 음성/영상통화: 방 단위로 발신, 수신(벨소리/진동), 거절, 나중에 참여, 나가기. 참가자 수에 맞춰 화면을 나누어 표시
+  - 영상통화 최대 6명, 음성통화 최대 8명. 받을 사람이 모두 거절하면 바로 종료, 아무도 받지 않으면 45초 뒤 종료
+  - 2명 이상이 통화하다가 1명만 남으면 자동 종료
+- 통화 중 마이크 켜기/끄기, 카메라 켜기/끄기, 전면/후면 카메라 전환, 스피커폰, 통화 시간 표시
+- 통화 기록(종료, 부재중, 취소, 받지 않음)을 방에 시스템 메시지로 남김
+
+## 한계 및 다음 단계
+
+- 앱이 꺼져 있을 때 전화/메시지를 받으려면 위의 Firebase 설정이 필요합니다. 사용자가 앱을 강제 종료하면 Android 정책상 다시 열 때까지 푸시를 받지 못합니다.
+- 공인 IP가 바뀌면 최대 5분 안에 자동으로 반영됩니다. 그동안 TURN을 거치던 통화는 끊길 수 있습니다. 서버 사설 IP(192.168.0.24)가 바뀌는 경우도 coturn에는 자동 반영되지만, **공유기 포트포워딩 대상은 직접 바꿔야 합니다.** 공유기에서 서버 IP를 고정 할당해 두는 것을 권장합니다.
+- TURN 중계 포트가 41개(49160-49200)라서 TURN을 거치는 동시 연결(참가자 쌍)은 약 20개까지입니다. 늘리려면 포트 범위를 넓히세요.
+- 메시 방식이라 참가자가 N명이면 각 기기가 영상을 N-1번 인코딩해서 올려 보냅니다. 영상은 6명 정도가 한계입니다. 더 큰 통화가 필요하면 SFU(mediasoup, LiveKit 등)로 바꿔야 합니다.
+- TURN을 거치는 그룹 통화는 참가자 쌍마다 중계 포트를 쓰므로 TURN 포트 범위를 더 빨리 소모합니다.
+- 사진/파일 전송은 아직 없습니다. 알림에서 바로 답장하는 기능도 없습니다.
+- 백그라운드에서도 통화를 유지하려면 포그라운드 서비스(`microphone|camera` 타입)를 추가해야 합니다.
+- 모든 ABI의 WebRTC 네이티브 라이브러리가 포함되어 APK가 약 60MB입니다. 배포할 때는 AAB나 `abiFilters`로 크기를 줄이세요.
+- 프로젝트 경로에 한글이 있어서 `gradle.properties`에 `android.overridePathCheck=true`를 추가했습니다. 빌드에 문제가 생기면 영문 경로로 옮기세요.

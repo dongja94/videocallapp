@@ -1,0 +1,8 @@
+[Unit]
+Description=Update coturn public/private IP for videocall
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/opt/videocall/deploy/update-ip.sh
