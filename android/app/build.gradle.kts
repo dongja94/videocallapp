@@ -22,8 +22,8 @@ android {
         applicationId = "com.example.videocall"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 2
+        versionName = "1.1"
 
         // 서버 주소 (REST API 와 WebSocket)
         buildConfigField("String", "SERVER_URL", "\"https://chat.begentgroup.com\"")
