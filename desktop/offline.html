@@ -1,0 +1,36 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self'">
+<title>영상통화</title>
+<style>
+  :root { color-scheme: dark; font-family: 'Segoe UI', 'Malgun Gothic', sans-serif; }
+  body { margin: 0; height: 100vh; display: flex; align-items: center; justify-content: center; background: #0f1115; color: #e8eaed; }
+  .card { text-align: center; max-width: 420px; padding: 24px; }
+  img { width: 72px; opacity: .8; }
+  h1 { font-size: 20px; margin: 16px 0 8px; }
+  p { color: #8b93a1; line-height: 1.6; margin: 4px 0; }
+  code { color: #a9c4ff; }
+  button { margin-top: 18px; padding: 9px 20px; border-radius: 8px; border: 0; background: #3b6ef5; color: #fff; font: inherit; cursor: pointer; }
+</style>
+</head>
+<body>
+<div class="card">
+  <img src="assets/icon.png" alt="">
+  <h1>서버에 연결할 수 없습니다</h1>
+  <p>인터넷 연결을 확인하세요. 잠시 후 자동으로 다시 시도합니다.</p>
+  <p><code id="server"></code></p>
+  <p id="error"></p>
+  <button id="retry">다시 시도</button>
+</div>
+<script>
+  const q = new URLSearchParams(location.search);
+  document.getElementById('server').textContent = q.get('server') || '';
+  document.getElementById('error').textContent = q.get('error') || '';
+  const retry = () => window.desktop && window.desktop.retry();
+  document.getElementById('retry').onclick = retry;
+  setTimeout(retry, 10000);
+</script>
+</body>
+</html>

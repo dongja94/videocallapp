@@ -7,6 +7,13 @@
 //      새로 들어온 B 가 기존 참가자 각각에게 offer 를 보낸다 (동시 offer 충돌 방지)
 //   3) rtc(offer/answer/ice) 는 같은 통화의 참가자끼리만 중계
 //   4) call-leave / 연결 끊김 -> call-peer-left. 참가자가 1명만 남으면(2명 이상이었던 적이 있을 때) 통화 종료
+//
+// 한 사용자가 여러 기기(휴대폰, PC)로 동시에 접속할 수 있다.
+//   - 벨(call-ring)과 통화 상태(call-state)는 그 사용자의 모든 기기로 보낸다
+//   - 통화에는 기기 하나만 참가한다. 참가 중인 기기(connId)로만 call-joined/peer/rtc 를 보낸다
+//   - 한 기기에서 받거나 거절하면 다른 기기의 벨은 멈춘다 (call-ended answered_elsewhere / declined)
+//
+// 회의방(room.meeting)은 통화를 시작해도 벨이 울리지 않고, 참가자가 모두 나갈 때까지 계속된다.
 
 export const MAX_VIDEO_PARTICIPANTS = 6;
 export const MAX_AUDIO_PARTICIPANTS = 8;
@@ -16,10 +23,12 @@ export class CallHub {
   /**
    * @param {{
    *   store: import('./chat.js').ChatStore,
-   *   sendTo: (userId: string, msg: object) => void,
+   *   sendTo: (userId: string, msg: object) => void,          그 사용자의 모든 기기
+   *   sendToConn: (connId: string, msg: object) => void,      기기 하나
+   *   sendToOthers: (userId: string, exceptConnId: string, msg: object) => void,
    *   isOnline: (userId: string) => boolean,
    *   postSystemMessage: (roomId: number, text: string) => void,
-   *   shouldPush?: (userId: string) => boolean,
+   *   shouldPush?: (userId: string, kind: 'call'|'message') => boolean,
    *   push?: (userId: string, data: object, opts?: {ttlSec?: number}) => void,
    *   log?: (...a: any[]) => void,
    * }} deps
@@ -42,6 +51,7 @@ export class CallHub {
     return { callType: c.callType, participants: [...c.participants.keys()], startedAt: c.startedAt };
   }
 
+  /** @param {{id: string, name: string, connId: string}} user  요청한 기기 */
   start(user, roomId, callType) {
     roomId = Number(roomId);
     if (!this.d.store.isMember(roomId, user.id)) return this.error(user, 'not_member', '대화방 멤버가 아닙니다');
@@ -52,8 +62,9 @@ export class CallHub {
     const call = {
       roomId,
       isGroup: room.isGroup,
+      meeting: room.meeting,
       callType: callType === 'audio' ? 'audio' : 'video',
-      participants: new Map([[user.id, { id: user.id, name: user.name }]]),
+      participants: new Map([[user.id, participant(user)]]),
       ringing: new Set(),
       /** 벨 푸시를 보낸 사용자 (벨이 멈추면 취소 푸시를 보낸다) */
       pushed: new Set(),
@@ -67,13 +78,18 @@ export class CallHub {
     this.userCall.set(user.id, roomId);
     this.log(`통화 시작: 방 ${roomId} (${call.callType}) by ${user.id}`);
 
-    this.d.sendTo(user.id, { type: 'call-joined', roomId, callType: call.callType, participants: [] });
+    this.d.sendToConn(user.connId, { type: 'call-joined', roomId, callType: call.callType, participants: [] });
+    if (call.meeting) {
+      this.d.postSystemMessage(roomId, `${user.name}님이 회의 통화를 시작했습니다`);
+      this.broadcastState(roomId);
+      return;
+    }
     for (const m of room.members) {
       if (m.id === user.id || this.userCall.has(m.id)) continue;
       call.ringing.add(m.id);
       const ring = this.ringFor(call, m.id);
       if (this.d.isOnline(m.id)) this.d.sendTo(m.id, ring);
-      if (this.shouldPush(m.id)) {
+      if (this.shouldPush(m.id, 'call')) {
         call.pushed.add(m.id);
         this.push(
           m.id,
@@ -93,18 +109,26 @@ export class CallHub {
   join(user, roomId) {
     roomId = Number(roomId);
     const call = this.calls.get(roomId);
-    if (!call) return this.d.sendTo(user.id, { type: 'call-ended', roomId, reason: 'not_found' });
+    if (!call) return this.d.sendToConn(user.connId, { type: 'call-ended', roomId, reason: 'not_found' });
     if (!this.d.store.isMember(roomId, user.id)) return this.error(user, 'not_member', '대화방 멤버가 아닙니다');
-    if (call.participants.has(user.id)) return;
+    const current = call.participants.get(user.id);
+    if (current?.connId === user.connId) return;
     const max = call.callType === 'video' ? MAX_VIDEO_PARTICIPANTS : MAX_AUDIO_PARTICIPANTS;
-    if (call.participants.size >= max) {
+    if (!current && call.participants.size >= max) {
       this.stopRingingFor(call, user.id, 'full');
-      return this.d.sendTo(user.id, { type: 'call-ended', roomId, reason: 'full' });
+      return this.d.sendToConn(user.connId, { type: 'call-ended', roomId, reason: 'full' });
     }
-    this.leaveCurrent(user.id);
+    // 다른 기기로 같은 통화에 참가 중이면 그 기기는 통화에서 빠진다
+    if (current) {
+      this.d.sendToConn(current.connId, { type: 'call-ended', roomId, reason: 'answered_elsewhere' });
+    }
+    this.leaveCurrent(user.id, { keepCall: !!current });
 
-    const existing = [...call.participants.values()];
-    call.participants.set(user.id, { id: user.id, name: user.name });
+    const existing = [...call.participants.values()].map(publicUser);
+    call.participants.set(user.id, participant(user));
+    if (call.ringing.has(user.id)) {
+      this.d.sendToOthers(user.id, user.connId, { type: 'call-ended', roomId, reason: 'answered_elsewhere' });
+    }
     this.stopRingingFor(call, user.id, 'answered');
     this.userCall.set(user.id, roomId);
     call.peak = Math.max(call.peak, call.participants.size);
@@ -112,44 +136,54 @@ export class CallHub {
     if (!call.isGroup) this.stopRinging(call);
     this.log(`통화 참가: 방 ${roomId} + ${user.id} (${call.participants.size}명)`);
 
-    this.d.sendTo(user.id, { type: 'call-joined', roomId, callType: call.callType, participants: existing });
-    for (const p of existing) this.d.sendTo(p.id, { type: 'call-peer-joined', roomId, user: { id: user.id, name: user.name } });
+    this.d.sendToConn(user.connId, { type: 'call-joined', roomId, callType: call.callType, participants: existing });
+    for (const p of call.participants.values()) {
+      if (p.id !== user.id) this.d.sendToConn(p.connId, { type: 'call-peer-joined', roomId, user: publicUser(user) });
+    }
     this.broadcastState(roomId);
   }
 
   decline(userId, roomId) {
     const call = this.calls.get(Number(roomId));
     if (!call || !call.ringing.has(userId)) return;
+    // 다른 기기에서 울리던 벨도 멈춘다
+    this.d.sendTo(userId, { type: 'call-ended', roomId: call.roomId, reason: 'declined' });
     this.stopRingingFor(call, userId, 'declined');
     this.log(`통화 거절: 방 ${call.roomId} - ${userId}`);
     // 아무도 받지 않았고 더 이상 벨이 울리는 사람도 없으면 종료
     if (call.peak < 2 && call.ringing.size === 0) this.end(call, 'declined');
   }
 
-  leave(userId) {
+  /**
+   * 통화 나가기. connId 를 주면 그 기기가 참가 중일 때만 나간다.
+   * keepCall: 같은 사용자가 다른 기기로 옮겨 가는 중이라 통화를 끝내지 않는다.
+   */
+  leave(userId, { connId = null, keepCall = false } = {}) {
     const roomId = this.userCall.get(userId);
     if (roomId === undefined) return;
     const call = this.calls.get(roomId);
+    if (connId && call?.participants.get(userId)?.connId !== connId) return;
     this.userCall.delete(userId);
     if (!call) return;
     call.participants.delete(userId);
     this.log(`통화 나감: 방 ${roomId} - ${userId} (${call.participants.size}명)`);
-    for (const p of call.participants.values()) this.d.sendTo(p.id, { type: 'call-peer-left', roomId, userId });
+    for (const p of call.participants.values()) this.d.sendToConn(p.connId, { type: 'call-peer-left', roomId, userId });
+    if (keepCall) return;
 
     if (call.participants.size === 0) this.end(call, call.peak < 2 ? 'canceled' : 'ended');
-    else if (call.participants.size === 1 && call.peak >= 2) this.end(call, 'ended');
+    else if (call.participants.size === 1 && call.peak >= 2 && !call.meeting) this.end(call, 'ended');
     else this.broadcastState(roomId);
   }
 
-  /** 사용자가 서버 연결을 잃었을 때. 울리던 벨은 그대로 둔다 (푸시 알림으로 받을 수 있음) */
-  disconnected(userId) {
-    this.leave(userId);
+  /** 기기 하나가 서버 연결을 잃었을 때. 울리던 벨은 그대로 둔다 (푸시 알림이나 다른 기기로 받을 수 있음) */
+  disconnected(userId, connId) {
+    this.leave(userId, { connId });
   }
 
-  /** 다시 접속한 사용자에게 아직 울리고 있는 벨을 다시 보낸다 */
-  resendRings(userId) {
+  /** 다시 접속한 기기에 아직 울리고 있는 벨을 다시 보낸다 */
+  resendRings(userId, connId) {
     for (const call of this.calls.values()) {
-      if (call.ringing.has(userId)) this.d.sendTo(userId, this.ringFor(call, userId));
+      if (call.ringing.has(userId)) this.d.sendToConn(connId, this.ringFor(call, userId));
     }
   }
 
@@ -163,6 +197,9 @@ export class CallHub {
     const roomId = Number(msg.roomId);
     const to = typeof msg.to === 'string' ? msg.to : '';
     if (this.userCall.get(user.id) !== roomId || this.userCall.get(to) !== roomId) return;
+    const call = this.calls.get(roomId);
+    const target = call?.participants.get(to);
+    if (!target || call.participants.get(user.id)?.connId !== user.connId) return;
     if (!['offer', 'answer', 'ice'].includes(msg.kind)) return;
     const out = { type: 'rtc', roomId, from: user.id, kind: msg.kind };
     if (msg.kind === 'ice') {
@@ -172,13 +209,13 @@ export class CallHub {
       if (typeof msg.sdp !== 'string') return;
       out.sdp = msg.sdp;
     }
-    this.d.sendTo(to, out);
+    this.d.sendToConn(target.connId, out);
   }
 
   // ---------------- 내부 ----------------
 
-  leaveCurrent(userId) {
-    if (this.userCall.has(userId)) this.leave(userId);
+  leaveCurrent(userId, opts) {
+    if (this.userCall.has(userId)) this.leave(userId, opts);
   }
 
   ringFor(call, userId) {
@@ -218,9 +255,9 @@ export class CallHub {
     if (this.calls.get(call.roomId) !== call) return;
     clearTimeout(call.ringTimer);
     this.calls.delete(call.roomId);
-    for (const id of call.participants.keys()) {
-      this.userCall.delete(id);
-      this.d.sendTo(id, { type: 'call-ended', roomId: call.roomId, reason });
+    for (const p of call.participants.values()) {
+      this.userCall.delete(p.id);
+      this.d.sendToConn(p.connId, { type: 'call-ended', roomId: call.roomId, reason });
     }
     for (const id of [...call.ringing]) {
       this.d.sendTo(id, { type: 'call-ended', roomId: call.roomId, reason: 'missed' });
@@ -230,7 +267,8 @@ export class CallHub {
 
     const kind = call.callType === 'video' ? '영상' : '음성';
     let text;
-    if (call.connectedAt) text = `${kind}통화가 종료되었습니다 (${formatDuration(Date.now() - call.connectedAt)})`;
+    if (call.meeting) text = `회의 통화가 종료되었습니다 (${formatDuration(Date.now() - call.startedAt)})`;
+    else if (call.connectedAt) text = `${kind}통화가 종료되었습니다 (${formatDuration(Date.now() - call.connectedAt)})`;
     else if (reason === 'declined') text = `${kind}통화를 받지 않았습니다`;
     else if (reason === 'canceled') text = `${kind}통화가 취소되었습니다`;
     else text = `부재중 ${kind}통화`;
@@ -246,8 +284,16 @@ export class CallHub {
   }
 
   error(user, code, message) {
-    this.d.sendTo(user.id, { type: 'error', code, message });
+    this.d.sendToConn(user.connId, { type: 'error', code, message });
   }
+}
+
+function participant(user) {
+  return { id: user.id, name: user.name, connId: user.connId, ...(user.guest ? { guest: true } : {}) };
+}
+
+function publicUser(p) {
+  return { id: p.id, name: p.name, ...(p.guest ? { guest: true } : {}) };
 }
 
 function formatDuration(ms) {

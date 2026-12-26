@@ -22,6 +22,10 @@ data class Room(
     val lastMessage: Message?,
     val unread: Int,
     val activeCall: ActiveCall?,
+    /** 회의방: 링크로 누구나(손님 포함) 들어올 수 있고 통화를 시작해도 벨이 울리지 않는다 */
+    val meeting: Boolean = false,
+    /** 초대 링크 코드 (<서버>/m/<코드>). 없으면 null */
+    val inviteCode: String? = null,
 )
 
 data class Message(
@@ -74,6 +78,8 @@ fun JSONObject.toRoom(): Room {
         lastMessage = optJSONObject("lastMessage")?.toMessage(),
         unread = optInt("unread"),
         activeCall = optJSONObject("activeCall")?.toActiveCall(),
+        meeting = optBoolean("meeting"),
+        inviteCode = if (isNull("inviteCode")) null else optString("inviteCode").ifEmpty { null },
     )
 }
 

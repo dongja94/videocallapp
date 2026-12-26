@@ -31,7 +31,7 @@ async function api(method, url, body, token) {
 const pushes = async () => (await (await fetch(`${BASE}/test/pushes`)).json()).pushes;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-function wsClient(label, token) {
+function wsClient(label, token, extra = {}) {
   const ws = new WebSocket(`ws://127.0.0.1:${PORT}/ws`);
   const queue = [];
   const waiters = [];
@@ -67,7 +67,7 @@ function wsClient(label, token) {
     },
     opened: new Promise((r) => ws.once('open', r)),
   };
-  c.opened.then(() => c.send({ type: 'auth', token }));
+  c.opened.then(() => c.send({ type: 'auth', token, ...extra }));
   return c;
 }
 
@@ -379,8 +379,126 @@ try {
   assert.equal((await api('GET', `/api/rooms/${group.id}`, null, tD)).status, 404);
   assert.equal((await api('POST', `/api/rooms/${direct.id}/leave`, null, tA)).body.error, 'not_group');
 
-  console.log('✔ 서버 스모크 테스트 통과 (계정/친구/대화방/메시지/다자간 통화/푸시)');
-  for (const x of [A2, D]) x.ws.close();
+  // ---------------- 여러 기기 동시 접속 ----------------
+  step = '여러 기기';
+  await pushes();
+  assert.equal((await api('POST', '/api/signup', { userId: 'guest_abc', password: 'password123' })).body.error, 'invalid_id');
+  const tE = await signup('erin_', '에린');
+  const tE2 = (await api('POST', '/api/login', { userId: 'erin_', password: 'password123' })).body.token;
+  const tF = await signup('frank', '프랭크');
+  assert.equal((await api('POST', '/api/push/register', { token: 'fcm-erin-phone-token' }, tE)).status, 200);
+  const E1 = wsClient('E1', tE, { platform: 'android' });
+  const E2 = wsClient('E2', tE2, { platform: 'desktop' });
+  const F = wsClient('F', tF, { platform: 'desktop' });
+  await Promise.all([E1.next('registered'), E2.next('registered'), F.next('registered')]);
+  await E1.none('error');
+  const fe = (await api('POST', '/api/rooms', { members: ['erin_'] }, tF)).body.room;
+  F.send({ type: 'msg', roomId: fe.id, body: '두 기기 모두' });
+  await E1.next('message', (m) => m.message.body === '두 기기 모두');
+  await E2.next('message', (m) => m.message.body === '두 기기 모두');
+
+  F.send({ type: 'call-start', roomId: fe.id, callType: 'video' });
+  await F.next('call-joined', (m) => m.roomId === fe.id);
+  await E1.next('call-ring', (m) => m.roomId === fe.id);
+  await E2.next('call-ring', (m) => m.roomId === fe.id);
+  await sleep(100);
+  assert.ok(!(await pushes()).some((x) => x.userId === 'erin_' && x.data.type === 'call'), '휴대폰 앱이 화면에 있으면 전화 푸시 없음');
+  E2.send({ type: 'call-join', roomId: fe.id });
+  assert.deepEqual((await E2.next('call-joined', (m) => m.roomId === fe.id)).participants, [{ id: 'frank', name: '프랭크' }]);
+  assert.equal((await E1.next('call-ended', (m) => m.roomId === fe.id)).reason, 'answered_elsewhere', '다른 기기의 벨은 멈춤');
+  await F.next('call-peer-joined', (m) => m.user.id === 'erin_');
+  F.send({ type: 'rtc', roomId: fe.id, to: 'erin_', kind: 'offer', sdp: 'v=0' });
+  assert.equal((await E2.next('rtc')).sdp, 'v=0', 'rtc 는 통화 중인 기기로만');
+  await E1.none('rtc');
+  // 통화 중이 아닌 기기(E1)가 끊어져도 통화는 계속, 통화 중인 기기(E2)가 끊어지면 통화에서 빠진다
+  E2.ws.close();
+  assert.equal((await F.next('call-ended', (m) => m.roomId === fe.id)).reason, 'ended');
+
+  step = '여러 기기: 거절과 푸시';
+  const E3 = wsClient('E3', tE2, { platform: 'desktop' });
+  await E3.next('registered');
+  E1.send({ type: 'app-state', foreground: false });
+  await sleep(100);
+  await pushes();
+  F.send({ type: 'msg', roomId: fe.id, body: 'PC 로 보는 중' });
+  await E3.next('message', (m) => m.message.body === 'PC 로 보는 중');
+  await sleep(100);
+  assert.equal((await pushes()).length, 0, 'PC 앱을 보고 있으면 메시지 푸시 없음');
+  F.send({ type: 'call-start', roomId: fe.id, callType: 'audio' });
+  await E1.next('call-ring', (m) => m.roomId === fe.id);
+  await E3.next('call-ring', (m) => m.roomId === fe.id);
+  await sleep(100);
+  assert.deepEqual((await pushes()).map((x) => [x.userId, x.data.type]), [['erin_', 'call']], '휴대폰이 백그라운드면 전화 푸시');
+  E1.send({ type: 'call-decline', roomId: fe.id });
+  assert.equal((await E3.next('call-ended', (m) => m.roomId === fe.id)).reason, 'declined', 'PC 의 벨도 멈춤');
+  assert.equal((await F.next('call-ended', (m) => m.roomId === fe.id)).reason, 'declined');
+
+  // ---------------- 회의방 / 초대 링크 / 손님 ----------------
+  step = '회의방';
+  r = await api('POST', '/api/meetings', { name: '주간 회의' }, tF);
+  const meet = r.body.room;
+  assert.equal(meet.meeting, true);
+  assert.equal(meet.name, '주간 회의');
+  assert.match(meet.inviteCode, /^[a-z]{3}-[a-z]{4}-[a-z]{3}$/);
+  r = await api('GET', `/api/meetings/${meet.inviteCode.toUpperCase()}`);
+  assert.equal(r.body.meeting.name, '주간 회의', '링크 정보는 로그인 없이 볼 수 있음');
+  assert.equal(r.body.meeting.guestAllowed, true);
+  assert.equal((await api('GET', '/api/meetings/abc-defg-hij')).status, 404);
+  r = await api('POST', `/api/meetings/${meet.inviteCode}/join`, null, tE);
+  assert.equal(r.body.room.id, meet.id);
+  assert.match((await F.next('message', (m) => m.message.roomId === meet.id && m.message.kind === 'system' && m.message.body.includes('링크'))).message.body, /에린님이 링크로 들어왔습니다/);
+  assert.equal((await api('POST', `/api/meetings/${meet.inviteCode}/join`, null, tE)).status, 200, '이미 멤버여도 성공');
+
+  step = '손님';
+  assert.equal((await api('POST', '/api/guest', { name: '', code: meet.inviteCode })).body.error, 'invalid_name');
+  r = await api('POST', '/api/guest', { name: '손님1', code: meet.inviteCode });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  const tG = r.body.token;
+  assert.equal(r.body.user.guest, true);
+  assert.equal(r.body.room.id, meet.id);
+  const guestId = r.body.user.id;
+  assert.ok(guestId.startsWith('guest_'));
+  assert.equal((await api('GET', '/api/contacts', null, tG)).body.error, 'guest_forbidden');
+  assert.equal((await api('POST', '/api/rooms', { members: ['frank'] }, tG)).body.error, 'guest_forbidden');
+  assert.equal((await api('POST', '/api/meetings', {}, tG)).body.error, 'guest_forbidden');
+  assert.deepEqual((await api('GET', '/api/rooms', null, tG)).body.rooms.map((x) => x.id), [meet.id]);
+  assert.equal((await api('POST', '/api/contacts', { userId: guestId }, tF)).body.error, 'user_not_found', '손님은 친구로 추가할 수 없음');
+  assert.equal((await api('POST', '/api/login', { userId: guestId, password: 'guest' })).status, 401, '손님 아이디로 로그인 불가');
+  r = await api('GET', `/api/rooms/${meet.id}`, null, tF);
+  assert.ok(r.body.room.members.some((u) => u.id === guestId && u.guest === true));
+
+  step = '회의 통화';
+  const G = wsClient('G', tG, { platform: 'web' });
+  assert.equal((await G.next('registered')).guest, true);
+  F.send({ type: 'call-start', roomId: meet.id, callType: 'video' });
+  await F.next('call-joined', (m) => m.roomId === meet.id);
+  await G.next('call-state', (m) => m.roomId === meet.id && m.call);
+  await E3.none('call-ring', (m) => m.roomId === meet.id);
+  await G.none('call-ring');
+  G.send({ type: 'call-join', roomId: meet.id });
+  assert.deepEqual((await G.next('call-joined', (m) => m.roomId === meet.id)).participants, [{ id: 'frank', name: '프랭크' }]);
+  assert.deepEqual((await F.next('call-peer-joined', (m) => m.roomId === meet.id)).user, { id: guestId, name: '손님1', guest: true });
+  F.send({ type: 'call-leave', roomId: meet.id });
+  await G.next('call-peer-left', (m) => m.userId === 'frank');
+  await G.none('call-ended', (m) => m.roomId === meet.id);
+  G.send({ type: 'call-leave', roomId: meet.id });
+  assert.match((await F.next('message', (m) => m.message.roomId === meet.id && m.message.body.startsWith('회의 통화가 종료'))).message.body, /회의 통화가 종료되었습니다/);
+
+  step = '단체방 초대 링크';
+  const grp = (await api('POST', '/api/rooms', { members: ['erin_'], group: true, name: '링크방' }, tF)).body.room;
+  assert.equal(grp.inviteCode, null);
+  r = await api('POST', `/api/rooms/${grp.id}/link`, null, tF);
+  const code = r.body.room.inviteCode;
+  assert.match(code, /^[a-z]{3}-[a-z]{4}-[a-z]{3}$/);
+  assert.equal((await api('POST', '/api/guest', { name: '손님2', code })).body.error, 'login_required', '일반 단체방은 손님 불가');
+  assert.equal((await api('POST', `/api/meetings/${code}/join`, null, tG)).body.error, 'login_required');
+  assert.equal((await api('POST', `/api/rooms/${fe.id}/link`, null, tF)).body.error, 'not_group');
+  r = await api('DELETE', `/api/rooms/${grp.id}/link`, null, tF);
+  assert.equal(r.body.room.inviteCode, null);
+  assert.equal((await api('GET', `/api/meetings/${code}`)).status, 404, '끈 링크는 쓸 수 없음');
+
+  console.log('✔ 서버 스모크 테스트 통과 (계정/친구/대화방/메시지/다자간 통화/푸시/여러 기기/회의방/손님)');
+  for (const x of [A2, D, E1, E3, F, G]) x.ws.close();
 } catch (e) {
   console.error(`✘ 테스트 실패 [${step}]:`, e.message);
   process.exitCode = 1;

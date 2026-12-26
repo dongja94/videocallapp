@@ -87,11 +87,17 @@ fun AppRoot(app: VideoCallApp) {
     // 알림을 눌러 열린 경우
     LaunchedEffect(pending, session) {
         val action = pending ?: return@LaunchedEffect
-        app.pendingAction.value = null
+        // 로그인 전이면 로그인한 뒤에 처리한다 (session 이 바뀌면 다시 실행됨)
         if (session == null) return@LaunchedEffect
+        app.pendingAction.value = null
         when (action) {
             is NotificationAction.OpenRoom -> route = Route.Chat(action.roomId)
             is NotificationAction.AddFriend -> confirmAddFriend = action.userId
+            is NotificationAction.JoinMeeting -> scope.launch {
+                runCatching { app.chat.joinByCode(action.code) }
+                    .onSuccess { route = Route.Chat(it.id) }
+                    .onFailure { Toast.makeText(context, it.message, Toast.LENGTH_SHORT).show() }
+            }
             is NotificationAction.ShowIncoming -> Unit // 수신 화면은 통화 상태로 표시됨
             is NotificationAction.AcceptCall -> requirePermissions(
                 callPermissions(action.call.video),

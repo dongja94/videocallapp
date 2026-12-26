@@ -1,7 +1,7 @@
 import http from 'node:http';
 import path from 'node:path';
 import { readFile } from 'node:fs/promises';
-import { createHmac } from 'node:crypto';
+import { createHmac, randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { WebSocketServer } from 'ws';
 import { Accounts, AccountError } from './accounts.js';
@@ -33,6 +33,25 @@ const TURN_USERNAME = process.env.TURN_USERNAME || '';
 const TURN_PASSWORD = process.env.TURN_PASSWORD || '';
 const TURN_TTL = Number(process.env.TURN_TTL) || 86400;
 const PUBLIC_DIR = path.join(ROOT, 'public');
+/** 웹 클라이언트 정적 파일 (경로 -> public/ 안의 파일) */
+const STATIC_FILES = { 'app.js': 'app.js', 'app.css': 'app.css', 'icon.png': 'icon.png', 'favicon.ico': 'icon.png' };
+const CSP = [
+  "default-src 'self'",
+  "script-src 'self'",
+  "style-src 'self' 'unsafe-inline'",
+  "img-src 'self' data: blob:",
+  "media-src 'self' blob:",
+  "connect-src 'self' ws: wss:",
+  "frame-ancestors 'none'",
+  "base-uri 'none'",
+  "form-action 'self'",
+].join('; ');
+const CONTENT_TYPES = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.png': 'image/png',
+};
 
 const accounts = new Accounts(DB_FILE);
 const store = new ChatStore(accounts.db);
@@ -87,24 +106,77 @@ function clientIp(req) {
 // ---------------------------------------------------------------------------
 // 접속 중인 사용자와 메시지 전송
 // ---------------------------------------------------------------------------
-/** userId -> { ws, id, name, foreground, sessionHash } */
+// 한 사용자가 여러 기기(휴대폰, PC 앱, 브라우저)로 동시에 접속할 수 있다.
+/** userId -> Map<connId, conn>   conn = { ws, connId, id, name, guest, platform, foreground, sessionHash } */
 const clients = new Map();
+/** connId -> conn */
+const conns = new Map();
+const PLATFORMS = new Set(['android', 'desktop', 'web']);
 
 function send(ws, msg) {
   if (ws.readyState === ws.OPEN) ws.send(JSON.stringify(msg));
 }
 
+/** 사용자의 모든 기기로 보낸다 */
 function sendTo(userId, msg) {
-  const c = clients.get(userId);
+  const map = clients.get(userId);
+  if (!map) return;
+  const data = JSON.stringify(msg);
+  for (const c of map.values()) if (c.ws.readyState === c.ws.OPEN) c.ws.send(data);
+}
+
+function sendToConn(connId, msg) {
+  const c = conns.get(connId);
   if (c) send(c.ws, msg);
+}
+
+function sendToOthers(userId, exceptConnId, msg) {
+  const map = clients.get(userId);
+  if (!map) return;
+  for (const c of map.values()) if (c.connId !== exceptConnId) send(c.ws, msg);
 }
 
 const isOnline = (userId) => clients.has(userId);
 
-/** 앱이 꺼져 있거나(연결 없음) 백그라운드에 있으면 푸시로 알린다 */
-function shouldPush(userId) {
-  const c = clients.get(userId);
-  return !c || !c.foreground;
+/**
+ * 휴대폰으로 푸시를 보낼지 (푸시는 Android 만 받는다)
+ *   message: 어느 기기에서도 앱을 보고 있지 않을 때 (PC 에서 읽고 있으면 휴대폰은 조용히)
+ *   call:    휴대폰 앱이 화면에 떠 있지 않을 때 (PC 와 휴대폰이 함께 울린다)
+ */
+function shouldPush(userId, kind = 'message') {
+  const map = clients.get(userId);
+  if (!map) return true;
+  const list = [...map.values()];
+  if (kind === 'call') return !list.some((c) => c.platform === 'android' && c.foreground);
+  return !list.some((c) => c.foreground);
+}
+
+function addConn(c) {
+  conns.set(c.connId, c);
+  let map = clients.get(c.id);
+  const first = !map;
+  if (!map) clients.set(c.id, (map = new Map()));
+  map.set(c.connId, c);
+  return first;
+}
+
+/** @returns {boolean} 그 사용자의 마지막 연결이었는지 */
+function removeConn(c) {
+  conns.delete(c.connId);
+  const map = clients.get(c.id);
+  if (!map || !map.delete(c.connId)) return false;
+  if (map.size) return false;
+  clients.delete(c.id);
+  return true;
+}
+
+/** 조건에 맞는 연결을 끊는다 (로그아웃, 비밀번호 변경) */
+function closeConns(userId, pred, code, reason) {
+  for (const c of [...(clients.get(userId)?.values() ?? [])]) {
+    if (!pred(c)) continue;
+    send(c.ws, { type: 'error', code: 'auth_failed' });
+    c.ws.close(code, reason);
+  }
 }
 
 function sendPush(userId, data, opts) {
@@ -172,15 +244,29 @@ function broadcastPresence(userId, online) {
 
 /** 이름이 바뀌면 본인과 친구/대화 상대에게 알리고, 방 이름이 달라질 수 있으니 방 정보도 다시 보낸다 */
 function broadcastProfile(user) {
-  const c = clients.get(user.id);
-  if (c) c.name = user.name;
+  for (const c of clients.get(user.id)?.values() ?? []) c.name = user.name;
   const msg = { type: 'profile', user };
   sendTo(user.id, msg);
   for (const id of store.interestedIn(user.id)) sendTo(id, msg);
   for (const room of store.roomsFor(user.id)) pushRoom(room.id);
 }
 
-const calls = new CallHub({ store, sendTo, isOnline, postSystemMessage, shouldPush, push: sendPush, log });
+const calls = new CallHub({ store, sendTo, sendToConn, sendToOthers, isOnline, postSystemMessage, shouldPush, push: sendPush, log });
+
+/** 방에 새 멤버가 들어왔음을 알린다 */
+function announceJoin(roomId, user, how) {
+  postSystemMessage(roomId, `${user.name}님이 ${how}`);
+  pushRoom(roomId);
+}
+
+// 만료된 세션과 손님 정리 (1시간마다)
+setInterval(() => {
+  accounts.purgeExpired();
+  const removed = store.removeExpiredGuests();
+  const rooms = new Set(removed.map((r) => r.roomId));
+  for (const roomId of rooms) if (store.roomFor(roomId, '')) pushRoom(roomId);
+  if (removed.length) log(`만료된 손님 ${removed.length}명을 방에서 내보냄`);
+}, 3600_000).unref();
 
 // ---------------------------------------------------------------------------
 // 로그인/가입 시도 제한: IP 당 10분에 20회
@@ -227,8 +313,15 @@ setInterval(() => {
 //   POST   /api/rooms/:id/decline-call 수신 거절 (앱이 서버에 연결되지 않은 상태에서 알림의 거절 버튼을 눌렀을 때)
 //   POST   /api/push/register          {token, platform?}  FCM 기기 토큰 등록 (로그인 세션에 묶임)
 //   POST   /api/push/unregister        {token}
+//   GET    /api/meetings/:code         (로그인 불필요) 링크의 방 정보 {meeting:{code,name,meeting,guestAllowed,memberCount,inCall}}
+//   POST   /api/guest                  (로그인 불필요) {name, code} -> {token, user, room}  손님으로 회의방 입장 (세션 24시간)
+//   POST   /api/meetings               {name?} -> {room}   회의방 만들기 (초대 링크 포함)
+//   POST   /api/meetings/:code/join    -> {room}   링크로 방 들어가기 (손님은 회의방만)
+//   POST   /api/rooms/:id/link         -> {room}   단체방 초대 링크 만들기/새로 만들기
+//   DELETE /api/rooms/:id/link         -> {room}   초대 링크 끄기
+//   손님 토큰으로는 /api/me, /api/rooms(조회/메시지/읽음/나가기), /api/meetings/:code/join 만 쓸 수 있다
 //
-//   room = {id, name, isGroup, members:[{id,name}], lastMessage, unread, activeCall}
+//   room = {id, name, isGroup, meeting, inviteCode, members:[{id,name,guest?}], lastMessage, unread, activeCall}
 //   message = {id, roomId, senderId, senderName, kind:'text'|'system', body, createdAt}
 // ---------------------------------------------------------------------------
 class HttpError extends Error {
@@ -300,11 +393,57 @@ async function handleApi(req, res, url, query) {
       const token = bearer(req);
       const user = accounts.userForToken(token);
       accounts.logout(token);
-      if (user) clients.get(user.id)?.ws.close(4001, 'logout');
+      if (user) {
+        const hash = accounts.sessionHash(token);
+        for (const c of [...(clients.get(user.id)?.values() ?? [])]) if (c.sessionHash === hash) c.ws.close(4001, 'logout');
+      }
       return json(res, 200, { ok: true });
     }
 
+    // ---- 회의 링크 (로그인 없이) ----
+    if (method === 'GET' && (m = url.match(/^\/api\/meetings\/([^/]+)$/))) {
+      // 링크를 연 사람에게 보여 줄 방 정보 (이름, 인원, 통화 중인지)
+      const room = store.roomByCode(decodeURIComponent(m[1]));
+      if (!room) throw new HttpError('link_not_found', '없거나 만료된 링크입니다', 404);
+      const members = store.members(room.id);
+      const call = calls.stateOf(room.id);
+      return json(res, 200, {
+        meeting: {
+          code: room.invite_code,
+          name: room.name || members.map((u) => u.name).slice(0, 4).join(', '),
+          meeting: !!room.meeting,
+          guestAllowed: !!room.meeting,
+          memberCount: members.length,
+          inCall: call ? call.participants.length : 0,
+        },
+      });
+    }
+    if (method === 'POST' && url === '/api/guest') {
+      // 손님으로 회의방 들어가기: {name, code} -> {token, user, room}
+      if (rateLimited(clientIp(req))) {
+        throw new HttpError('rate_limited', '시도 횟수가 너무 많습니다. 잠시 후 다시 시도하세요', 429);
+      }
+      const body = await readJson(req);
+      const room = store.roomByCode(body.code);
+      if (!room) throw new HttpError('link_not_found', '없거나 만료된 링크입니다', 404);
+      if (!room.meeting) throw new HttpError('login_required', '로그인해야 들어갈 수 있는 방입니다', 403);
+      const result = accounts.createGuest(body.name);
+      const { roomId } = store.joinByCode(body.code, result.user);
+      log(`손님 입장: ${result.user.id} (${result.user.name}) -> 방 ${roomId}`);
+      announceJoin(roomId, result.user, '손님으로 들어왔습니다');
+      return json(res, 200, { ...result, room: withCall(store.roomFor(roomId, result.user.id)) });
+    }
+
     const me = requireUser(req);
+
+    // 손님은 자기가 들어간 회의방만 쓸 수 있다
+    if (me.guest) {
+      const allowed =
+        (method === 'GET' && (url === '/api/me' || url === '/api/rooms')) ||
+        /^\/api\/rooms\/\d+(\/(messages|read|leave))?$/.test(url) ||
+        /^\/api\/meetings\/[^/]+\/join$/.test(url);
+      if (!allowed) throw new HttpError('guest_forbidden', '손님은 사용할 수 없는 기능입니다. 회원가입 후 이용하세요', 403);
+    }
 
     if (method === 'GET' && url === '/api/me') return json(res, 200, { user: me });
     if (method === 'POST' && url === '/api/me') {
@@ -325,11 +464,8 @@ async function handleApi(req, res, url, query) {
       await accounts.changePassword(me.id, token, body.currentPassword, body.newPassword);
       log(`비밀번호 변경: ${me.id}`);
       // 다른 기기(지워진 세션)로 접속 중이면 끊는다
-      const c = clients.get(me.id);
-      if (c && c.sessionHash !== accounts.sessionHash(token)) {
-        send(c.ws, { type: 'error', code: 'auth_failed' });
-        c.ws.close(4001, 'password changed');
-      }
+      const hash = accounts.sessionHash(token);
+      closeConns(me.id, (c) => c.sessionHash !== hash, 4001, 'password changed');
       return json(res, 200, { ok: true });
     }
 
@@ -377,6 +513,33 @@ async function handleApi(req, res, url, query) {
         }
         return json(res, 200, { contact: { ...contact, online: isOnline(contact.id) } });
       }
+    }
+
+    // ---- 회의방 / 초대 링크 ----
+    if (method === 'POST' && url === '/api/meetings') {
+      const body = await readJson(req);
+      const name = typeof body.name === 'string' && body.name.trim() ? body.name : `${me.name}님의 회의`;
+      const roomId = store.createMeeting(me.id, name);
+      log(`회의방 생성: ${roomId} by ${me.id}`);
+      pushRoom(roomId);
+      return json(res, 200, { room: withCall(store.roomFor(roomId, me.id)) });
+    }
+    if (method === 'POST' && (m = url.match(/^\/api\/meetings\/([^/]+)\/join$/))) {
+      const { roomId, added } = store.joinByCode(decodeURIComponent(m[1]), me);
+      if (added) {
+        log(`링크로 입장: ${me.id} -> 방 ${roomId}`);
+        announceJoin(roomId, me, me.guest ? '손님으로 들어왔습니다' : '링크로 들어왔습니다');
+      }
+      return json(res, 200, { room: withCall(store.roomFor(roomId, me.id)) });
+    }
+    if ((m = url.match(/^\/api\/rooms\/(\d+)\/link$/))) {
+      // 초대 링크 만들기/새로 만들기(POST), 끄기(DELETE)
+      const roomId = Number(m[1]);
+      if (method === 'POST') store.resetInviteCode(roomId, me.id);
+      else if (method === 'DELETE') store.clearInviteCode(roomId, me.id);
+      else throw new HttpError('not_found', '없는 API 입니다', 404);
+      pushRoom(roomId);
+      return json(res, 200, { room: withCall(store.roomFor(roomId, me.id)) });
     }
 
     // ---- 대화방 ----
@@ -445,16 +608,24 @@ const server = http.createServer(async (req, res) => {
   const u = new URL(req.url || '/', 'http://localhost');
   const url = u.pathname;
   if (url.startsWith('/api/')) return handleApi(req, res, url, u.searchParams);
-  if (url === '/health') return json(res, 200, { ok: true, online: clients.size, push: push.enabled });
+  if (url === '/health') return json(res, 200, { ok: true, online: clients.size, connections: conns.size, push: push.enabled });
   if (PUSH_TEST && url === '/test/pushes') return json(res, 200, { pushes: testPushes.splice(0) });
-  if (url === '/' || url === '/index.html') {
+  // 웹 클라이언트 (브라우저와 PC 앱이 함께 쓴다). /m/<코드> 는 회의 링크
+  const file = url === '/' || url === '/index.html' || /^\/m\/[^/]+\/?$/.test(url) ? 'index.html' : STATIC_FILES[url.slice(1)];
+  if (file) {
     try {
-      const html = await readFile(path.join(PUBLIC_DIR, 'index.html'));
-      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
-      res.end(html);
+      const data = await readFile(path.join(PUBLIC_DIR, file));
+      res.writeHead(200, {
+        'content-type': CONTENT_TYPES[path.extname(file)] ?? 'application/octet-stream',
+        'cache-control': 'no-cache',
+        'x-content-type-options': 'nosniff',
+        'referrer-policy': 'no-referrer',
+        ...(file === 'index.html' ? { 'content-security-policy': CSP } : {}),
+      });
+      res.end(data);
     } catch {
-      res.writeHead(500);
-      res.end('index.html not found');
+      res.writeHead(404);
+      res.end('not found');
     }
     return;
   }
@@ -466,7 +637,8 @@ const server = http.createServer(async (req, res) => {
 // WebSocket (경로 /ws)
 //
 // 클라이언트 -> 서버
-//   {type:'auth', token, foreground?}                      접속 후 첫 메시지 (foreground 기본 true)
+//   {type:'auth', token, foreground?, platform?}           접속 후 첫 메시지 (foreground 기본 true,
+//                                                          platform: android(기본) | desktop | web)
 //   {type:'app-state', foreground}                         앱이 화면에 보이는지. false 면 메시지/전화를 푸시로도 보낸다
 //   {type:'msg', roomId, body, clientId}                   메시지 보내기
 //   {type:'call-start', roomId, callType:'audio'|'video'}  통화 시작 (진행 중이면 참가)
@@ -476,7 +648,7 @@ const server = http.createServer(async (req, res) => {
 //   {type:'rtc', roomId, to, kind:'offer'|'answer'|'ice', sdp?, candidate?}
 //
 // 서버 -> 클라이언트
-//   {type:'registered', id, name, iceServers}
+//   {type:'registered', id, name, guest, iceServers}
 //   {type:'presence', id, online}
 //   {type:'profile', user:{id,name}}      본인 또는 친구/대화 상대의 이름이 바뀜
 //   {type:'message', message, clientId?}
@@ -488,7 +660,8 @@ const server = http.createServer(async (req, res) => {
 //   {type:'call-ended', roomId, reason}   reason: ended|declined|no_answer|canceled|missed|full|not_found|answered_elsewhere
 //   {type:'call-state', roomId, call:null|{callType, participants:[id], startedAt}}
 //   {type:'rtc', roomId, from, kind, sdp?, candidate?}
-//   {type:'error', code, message?}        code: auth_failed | replaced | ...
+//   {type:'error', code, message?}        code: auth_failed | ...
+//   한 계정으로 여러 기기가 동시에 접속할 수 있다 (예전의 replaced 는 더 이상 보내지 않음)
 // ---------------------------------------------------------------------------
 const wss = new WebSocketServer({ server, path: '/ws', maxPayload: 64 * 1024 });
 
@@ -522,26 +695,21 @@ wss.on('connection', (ws, req) => {
         return;
       }
       clearTimeout(authTimer);
-      // 같은 계정으로 다른 기기에서 접속하면 기존 연결을 끊는다
-      const old = clients.get(user.id);
-      if (old) {
-        calls.disconnected(old.id);
-        clients.delete(user.id);
-        send(old.ws, { type: 'error', code: 'replaced' });
-        old.ws.close(4002, 'replaced');
-      }
       me = {
         ws,
+        connId: randomUUID(),
         id: user.id,
         name: user.name,
+        guest: user.guest,
+        platform: PLATFORMS.has(msg.platform) ? msg.platform : 'android',
         foreground: msg.foreground !== false,
         sessionHash: accounts.sessionHash(msg.token),
       };
-      clients.set(user.id, me);
-      log(`접속: ${me.id} (${clientIp(req)}) 현재 ${clients.size}명`);
-      send(ws, { type: 'registered', id: me.id, name: me.name, iceServers: iceServersFor(me.id) });
-      if (!old) broadcastPresence(me.id, true);
-      calls.resendRings(me.id);
+      const first = addConn(me);
+      log(`접속: ${me.id} [${me.platform}] (${clientIp(req)}) 현재 ${clients.size}명 / 연결 ${conns.size}개`);
+      send(ws, { type: 'registered', id: me.id, name: me.name, guest: me.guest, iceServers: iceServersFor(me.id) });
+      if (first) broadcastPresence(me.id, true);
+      calls.resendRings(me.id, me.connId);
       return;
     }
 
@@ -567,7 +735,7 @@ wss.on('connection', (ws, req) => {
         case 'call-decline':
           return calls.decline(me.id, msg.roomId);
         case 'call-leave':
-          return calls.leave(me.id);
+          return calls.leave(me.id, { connId: me.connId });
         case 'rtc':
           return calls.relay(me, msg);
         default:
@@ -585,11 +753,10 @@ wss.on('connection', (ws, req) => {
   ws.on('close', () => {
     clearTimeout(authTimer);
     if (!me) return;
-    if (clients.get(me.id) !== me) return; // 다른 기기 접속으로 이미 교체됨
-    clients.delete(me.id);
-    calls.disconnected(me.id);
-    log(`퇴장: ${me.id} 현재 ${clients.size}명`);
-    broadcastPresence(me.id, false);
+    const last = removeConn(me);
+    calls.disconnected(me.id, me.connId);
+    log(`퇴장: ${me.id} [${me.platform}] 현재 ${clients.size}명 / 연결 ${conns.size}개`);
+    if (last) broadcastPresence(me.id, false);
   });
 });
 

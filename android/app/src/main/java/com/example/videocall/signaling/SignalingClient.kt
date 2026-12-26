@@ -134,7 +134,7 @@ class SignalingClient(private val wsUrl: String) {
     private inner class Listener(private val token: String) : WebSocketListener() {
         override fun onOpen(webSocket: WebSocket, response: Response) {
             if (webSocket !== socket) return
-            webSocket.send(JSONObject().put("type", "auth").put("token", token).put("foreground", foreground).toString())
+            webSocket.send(JSONObject().put("type", "auth").put("token", token).put("foreground", foreground).put("platform", "android").toString())
         }
 
         override fun onMessage(webSocket: WebSocket, text: String) {

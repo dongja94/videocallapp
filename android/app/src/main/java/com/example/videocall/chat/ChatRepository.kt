@@ -162,6 +162,14 @@ class ChatRepository(private val api: ApiClient, private val signaling: Signalin
         upsertRoom(api.post("/api/rooms/$roomId/invite", JSONObject().put("userIds", JSONArray(userIds))).getJSONObject("room").toRoom())
     }
 
+    /** 회의/초대 링크 코드로 방에 들어가기 */
+    suspend fun joinByCode(code: String): Room =
+        upsertRoom(api.post("/api/meetings/$code/join").getJSONObject("room").toRoom())
+
+    /** 단체방 초대 링크 만들기 (이미 있으면 새 코드로 바뀐다) */
+    suspend fun createLink(roomId: Long): Room =
+        upsertRoom(api.post("/api/rooms/$roomId/link").getJSONObject("room").toRoom())
+
     suspend fun leave(roomId: Long) {
         api.post("/api/rooms/$roomId/leave")
         removeRoom(roomId)

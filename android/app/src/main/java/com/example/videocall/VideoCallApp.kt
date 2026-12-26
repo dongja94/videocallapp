@@ -71,6 +71,8 @@ sealed interface NotificationAction {
     data class AcceptCall(val call: IncomingCall) : NotificationAction
     /** 친구 추가 QR 링크로 열림 */
     data class AddFriend(val userId: String) : NotificationAction
+    /** 회의 링크로 열림 */
+    data class JoinMeeting(val code: String) : NotificationAction
 }
 
 class Prefs(context: Context) {

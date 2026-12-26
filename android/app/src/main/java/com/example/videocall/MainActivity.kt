@@ -58,6 +58,7 @@ class MainActivity : ComponentActivity() {
             Notifier.ACTION_SHOW_INCOMING -> IncomingCall.from(intent)?.let { NotificationAction.ShowIncoming(it) }
             Notifier.ACTION_ACCEPT_CALL -> IncomingCall.from(intent)?.let { NotificationAction.AcceptCall(it) }
             Intent.ACTION_VIEW -> FriendQr.parse(intent.dataString)?.let { NotificationAction.AddFriend(it) }
+                ?: meetingCode(intent.dataString)?.let { NotificationAction.JoinMeeting(it) }
             else -> null
         } ?: return
         // 앱 프로세스가 새로 시작된 경우를 위해 수신 상태를 먼저 복원한다
@@ -67,4 +68,13 @@ class MainActivity : ComponentActivity() {
         }
         app.pendingAction.value = action
     }
+}
+
+/** videocall://meet/<코드> 또는 https://<서버>/m/<코드> 에서 회의 코드를 꺼낸다 */
+fun meetingCode(link: String?): String? {
+    if (link.isNullOrBlank()) return null
+    val uri = runCatching { android.net.Uri.parse(link) }.getOrNull() ?: return null
+    val isMeet = (uri.scheme == "videocall" && uri.host == "meet") || uri.path?.startsWith("/m/") == true
+    if (!isMeet) return null
+    return Regex("[a-z]{3}-[a-z]{4}-[a-z]{3}").find(link.lowercase())?.value
 }
