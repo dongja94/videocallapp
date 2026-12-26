@@ -118,13 +118,34 @@ class ChatRepository(private val api: ApiClient, private val signaling: Signalin
 
     suspend fun addContact(userId: String): Contact {
         val c = api.post("/api/contacts", JSONObject().put("userId", userId.trim())).getJSONObject("contact").toContact()
-        _contacts.update { list -> (list.filter { it.id != c.id } + c).sortedBy { it.name.lowercase() } }
+        _contacts.update { list -> sortContacts(list.filter { it.id != c.id } + c) }
         return c
     }
 
     suspend fun removeContact(userId: String) {
         api.delete("/api/contacts/$userId")
         _contacts.update { list -> list.filter { it.id != userId } }
+    }
+
+    /** 여러 친구 삭제. 일부가 실패하면 성공한 것만 목록에서 지우고 예외를 던진다. */
+    suspend fun removeContacts(userIds: Collection<String>) {
+        var error: Exception? = null
+        for (id in userIds) {
+            try {
+                removeContact(id)
+            } catch (e: Exception) {
+                error = e
+            }
+        }
+        error?.let { throw it }
+    }
+
+    /** 친구 별명 바꾸기 (빈 문자열이면 지움). 1:1 방 이름은 서버가 room 이벤트로 다시 보낸다. */
+    suspend fun setAlias(userId: String, alias: String): Contact {
+        val c = api.post("/api/contacts/$userId", JSONObject().put("alias", alias.trim()))
+            .getJSONObject("contact").toContact()
+        _contacts.update { list -> sortContacts(list.map { if (it.id == c.id) c else it }) }
+        return c
     }
 
     /** 1:1 대화방 열기 (없으면 만든다) */
@@ -204,7 +225,7 @@ class ChatRepository(private val api: ApiClient, private val signaling: Signalin
     private fun onProfile(id: String, name: String) {
         _contacts.update { list ->
             if (list.none { it.id == id }) list
-            else list.map { if (it.id == id) it.copy(name = name) else it }.sortedBy { it.name.lowercase() }
+            else sortContacts(list.map { if (it.id == id) it.copy(name = name) else it })
         }
         _rooms.update { list ->
             list.map { r ->
@@ -259,6 +280,8 @@ class ChatRepository(private val api: ApiClient, private val signaling: Signalin
         _messages.value = emptyMap()
         hasMore.clear()
     }
+
+    private fun sortContacts(list: List<Contact>) = list.sortedBy { it.displayName.lowercase() }
 
     private fun sortRooms(list: List<Room>) =
         list.sortedWith(compareByDescending<Room> { it.lastMessage?.id ?: 0L }.thenByDescending { it.id })

@@ -106,8 +106,8 @@ fun PickContactsScreen(
                         val checked = c.id in selected
                         ListItem(
                             modifier = Modifier.clickable { if (checked) selected.remove(c.id) else selected.add(c.id) },
-                            leadingContent = { Avatar(c.name, 40.dp, online = c.online) },
-                            headlineContent = { Text(c.name) },
+                            leadingContent = { Avatar(c.displayName, 40.dp, online = c.online) },
+                            headlineContent = { Text(c.displayName) },
                             supportingContent = { Text("@${c.id}") },
                             trailingContent = {
                                 Checkbox(checked = checked, onCheckedChange = { if (it) selected.add(c.id) else selected.remove(c.id) })

@@ -11,6 +11,9 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -33,6 +36,7 @@ sealed interface Route {
     data object NewGroup : Route
     data class Invite(val roomId: Long) : Route
     data object Profile : Route
+    data object MyQr : Route
 }
 
 @Composable
@@ -55,6 +59,31 @@ fun AppRoot(app: VideoCallApp) {
     }
     LaunchedEffect(session) { if (session == null) route = Route.Home }
 
+    // ---- QR 로 친구 추가 ----
+    /** 기본 카메라 앱 등에서 친구 추가 링크로 열렸을 때 확인을 받을 아이디 */
+    var confirmAddFriend by remember { mutableStateOf<String?>(null) }
+    fun addFriendFromQr(userId: String) {
+        val me = session ?: return
+        if (userId == me.userId) {
+            Toast.makeText(context, "내 QR 코드입니다. 친구의 QR 코드를 스캔하세요", Toast.LENGTH_SHORT).show()
+            return
+        }
+        scope.launch {
+            val already = app.chat.contacts.value.any { it.id == userId }
+            runCatching { app.chat.addContact(userId) }
+                .onSuccess {
+                    val msg = if (already) "${it.displayName}님은 이미 친구입니다" else "${it.displayName}님을 친구로 추가했습니다"
+                    Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                    if (route == Route.MyQr) route = Route.Home
+                }
+                .onFailure { Toast.makeText(context, it.message, Toast.LENGTH_SHORT).show() }
+        }
+    }
+    val scanFriendQr = rememberFriendQrScanner(
+        onUserId = { addFriendFromQr(it) },
+        onInvalid = { Toast.makeText(context, "친구 추가용 QR 코드가 아닙니다", Toast.LENGTH_SHORT).show() },
+    )
+
     // 알림을 눌러 열린 경우
     LaunchedEffect(pending, session) {
         val action = pending ?: return@LaunchedEffect
@@ -62,6 +91,7 @@ fun AppRoot(app: VideoCallApp) {
         if (session == null) return@LaunchedEffect
         when (action) {
             is NotificationAction.OpenRoom -> route = Route.Chat(action.roomId)
+            is NotificationAction.AddFriend -> confirmAddFriend = action.userId
             is NotificationAction.ShowIncoming -> Unit // 수신 화면은 통화 상태로 표시됨
             is NotificationAction.AcceptCall -> requirePermissions(
                 callPermissions(action.call.video),
@@ -145,6 +175,8 @@ fun AppRoot(app: VideoCallApp) {
                 },
                 onReconnect = { app.signaling.connect(s.token) },
                 onProfile = { route = Route.Profile },
+                onMyQr = { route = Route.MyQr },
+                onScanQr = scanFriendQr,
                 notice = notice?.first,
                 onNotice = notice?.second,
             )
@@ -166,6 +198,11 @@ fun AppRoot(app: VideoCallApp) {
             Route.Profile -> {
                 BackHandler { route = Route.Home }
                 ProfileScreen(session = s, auth = app.auth, onBack = { route = Route.Home })
+            }
+
+            Route.MyQr -> {
+                BackHandler { route = Route.Home }
+                MyQrScreen(session = s, onBack = { route = Route.Home }, onScan = scanFriendQr)
             }
 
             Route.NewGroup -> {
@@ -201,5 +238,16 @@ fun AppRoot(app: VideoCallApp) {
                 )
             }
         }
+    }
+
+    confirmAddFriend?.let { id ->
+        if (s == null) return@let
+        AlertDialog(
+            onDismissRequest = { confirmAddFriend = null },
+            title = { Text("친구 추가") },
+            text = { Text("@$id 님을 친구로 추가할까요?") },
+            confirmButton = { TextButton(onClick = { confirmAddFriend = null; addFriendFromQr(id) }) { Text("추가") } },
+            dismissButton = { TextButton(onClick = { confirmAddFriend = null }) { Text("취소") } },
+        )
     }
 }

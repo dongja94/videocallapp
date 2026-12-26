@@ -92,7 +92,7 @@ try {
   // ---------------- 친구 / 접속 상태 ----------------
   step = '친구';
   let r = await api('POST', '/api/contacts', { userId: 'BOB_1' }, tA);
-  assert.deepEqual(r.body.contact, { id: 'bob_1', name: '밥', online: false });
+  assert.deepEqual(r.body.contact, { id: 'bob_1', name: '밥', alias: null, online: false });
   assert.equal((await api('POST', '/api/contacts', { userId: 'nobody' }, tA)).body.error, 'user_not_found');
   assert.equal((await api('POST', '/api/contacts', { userId: 'alice' }, tA)).body.error, 'self');
   await api('POST', '/api/contacts', { userId: 'carol' }, tA);
@@ -122,6 +122,23 @@ try {
   assert.equal((await B.next('room', (m) => m.room.id === direct.id)).room.name, '앨리스');
   r = await api('POST', '/api/rooms', { members: ['bob_1'] }, tA);
   assert.equal(r.body.room.id, direct.id, '같은 상대와의 1:1 방은 하나');
+
+  // 친구 별명: 나에게만 보이고, 이름 없는 방 이름에도 쓰인다
+  step = '친구 별명';
+  r = await api('POST', '/api/contacts/bob_1', { alias: '  밥 친구 ' }, tA);
+  assert.equal(r.body.contact.alias, '밥 친구');
+  assert.equal(r.body.contact.name, '밥');
+  assert.equal((await A.next('room', (m) => m.room.id === direct.id && m.room.name === '밥 친구')).room.name, '밥 친구');
+  assert.equal((await api('GET', `/api/rooms/${direct.id}`, null, tA)).body.room.name, '밥 친구');
+  assert.equal((await api('GET', `/api/rooms/${direct.id}`, null, tB)).body.room.name, '앨리스', '상대에게는 영향 없음');
+  r = await api('GET', '/api/contacts', null, tA);
+  assert.equal(r.body.contacts.find((c) => c.id === 'bob_1').alias, '밥 친구');
+  assert.equal((await api('POST', '/api/contacts/carol', { alias: 'x'.repeat(21) }, tA)).body.error, 'invalid_alias');
+  assert.equal((await api('POST', '/api/contacts/dave_', { alias: '데' }, tB)).body.error, 'not_contact');
+  r = await api('POST', '/api/contacts/bob_1', { alias: '' }, tA);
+  assert.equal(r.body.contact.alias, null, '빈 별명은 지움');
+  await A.next('room', (m) => m.room.id === direct.id && m.room.name === '밥');
+  step = '1:1 대화';
 
   A.send({ type: 'msg', roomId: direct.id, body: '안녕 밥', clientId: 'c-1' });
   const echo = await A.next('message');

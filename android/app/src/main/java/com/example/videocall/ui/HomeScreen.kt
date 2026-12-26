@@ -1,6 +1,7 @@
 package com.example.videocall.ui
 
 import android.widget.Toast
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
@@ -11,6 +12,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -18,11 +20,18 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Chat
 import androidx.compose.material.icons.filled.Call
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.GroupAdd
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.PersonAdd
+import androidx.compose.material.icons.filled.PersonRemove
+import androidx.compose.material.icons.filled.QrCode
+import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.HorizontalDivider
@@ -32,13 +41,16 @@ import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -71,6 +83,8 @@ fun HomeScreen(
     onCallContact: (userId: String, video: Boolean) -> Unit,
     onReconnect: () -> Unit,
     onProfile: () -> Unit,
+    onMyQr: () -> Unit,
+    onScanQr: () -> Unit,
     /** 알림 설정 안내 (앱이 꺼져 있을 때 전화를 못 받는 경우) */
     notice: String? = null,
     onNotice: (() -> Unit)? = null,
@@ -83,19 +97,59 @@ fun HomeScreen(
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
 
+    // 친구 편집 모드: 여러 명을 골라 삭제
+    var editing by rememberSaveable { mutableStateOf(false) }
+    val selected = remember { mutableStateListOf<String>() }
+    var editingContact by remember { mutableStateOf<Contact?>(null) }
+    var confirmBulkDelete by remember { mutableStateOf(false) }
+    fun stopEditing() {
+        editing = false
+        selected.clear()
+    }
+    // 목록에서 사라진 친구는 선택에서도 뺀다
+    LaunchedEffect(contacts) {
+        val ids = contacts.map { it.id }.toSet()
+        selected.retainAll(ids)
+        if (contacts.isEmpty()) editing = false
+    }
+    BackHandler(enabled = editing) { stopEditing() }
+
     Scaffold(
         topBar = {
-            TopAppBar(
-                title = {
-                    Column(Modifier.clickable(onClick = onProfile)) {
-                        Text(if (tab == 0) "친구" else "대화")
-                        Text("${session.name} @${session.userId}", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
-                },
-                actions = {
-                    IconButton(onClick = onProfile) { Avatar(session.name, 32.dp) }
-                },
-            )
+            if (editing) {
+                TopAppBar(
+                    navigationIcon = { IconButton(onClick = { stopEditing() }) { Icon(Icons.Default.Close, "편집 끝내기") } },
+                    title = { Text(if (selected.isEmpty()) "친구 편집" else "${selected.size}명 선택") },
+                    actions = {
+                        val all = selected.size == contacts.size
+                        TextButton(onClick = {
+                            selected.clear()
+                            if (!all) selected.addAll(contacts.map { it.id })
+                        }) { Text(if (all) "선택 해제" else "전체 선택") }
+                        IconButton(enabled = selected.isNotEmpty(), onClick = { confirmBulkDelete = true }) {
+                            Icon(Icons.Default.Delete, "선택한 친구 삭제")
+                        }
+                    },
+                )
+            } else {
+                TopAppBar(
+                    title = {
+                        Column(Modifier.clickable(onClick = onProfile)) {
+                            Text(if (tab == 0) "친구" else "대화")
+                            Text("${session.name} @${session.userId}", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    },
+                    actions = {
+                        if (tab == 0) {
+                            IconButton(onClick = onMyQr) { Icon(Icons.Default.QrCode, "내 QR 코드") }
+                            if (contacts.isNotEmpty()) {
+                                IconButton(onClick = { editing = true }) { Icon(Icons.Default.Edit, "친구 편집") }
+                            }
+                        }
+                        IconButton(onClick = onProfile) { Avatar(session.name, 32.dp) }
+                    },
+                )
+            }
         },
         bottomBar = {
             NavigationBar {
@@ -104,7 +158,7 @@ fun HomeScreen(
                     icon = { Icon(Icons.Default.Person, null) }, label = { Text("친구") },
                 )
                 NavigationBarItem(
-                    selected = tab == 1, onClick = { tab = 1 },
+                    selected = tab == 1, onClick = { stopEditing(); tab = 1 },
                     icon = {
                         Box {
                             Icon(Icons.AutoMirrored.Filled.Chat, null)
@@ -116,8 +170,10 @@ fun HomeScreen(
             }
         },
         floatingActionButton = {
-            FloatingActionButton(onClick = { if (tab == 0) showAdd = true else onNewGroup() }) {
-                Icon(if (tab == 0) Icons.Default.PersonAdd else Icons.Default.GroupAdd, if (tab == 0) "친구 추가" else "단체방 만들기")
+            if (!editing) {
+                FloatingActionButton(onClick = { if (tab == 0) showAdd = true else onNewGroup() }) {
+                    Icon(if (tab == 0) Icons.Default.PersonAdd else Icons.Default.GroupAdd, if (tab == 0) "친구 추가" else "단체방 만들기")
+                }
             }
         },
     ) { padding ->
@@ -132,6 +188,10 @@ fun HomeScreen(
             if (tab == 0) {
                 ContactsTab(
                     contacts = contacts,
+                    editing = editing,
+                    selected = selected,
+                    onToggle = { id -> if (id in selected) selected.remove(id) else selected.add(id) },
+                    onEdit = { editingContact = it },
                     onChat = { id ->
                         scope.launch {
                             runCatching { chat.openDirect(id) }
@@ -140,7 +200,6 @@ fun HomeScreen(
                         }
                     },
                     onCall = onCallContact,
-                    onRemove = { id -> scope.launch { runCatching { chat.removeContact(id) } } },
                 )
             } else {
                 RoomsTab(rooms = rooms, onOpen = onOpenRoom)
@@ -156,6 +215,50 @@ fun HomeScreen(
                 showAdd = false
                 Toast.makeText(context, "친구를 추가했습니다", Toast.LENGTH_SHORT).show()
             },
+            onScanQr = { showAdd = false; onScanQr() },
+        )
+    }
+
+    editingContact?.let { c ->
+        ContactEditDialog(
+            contact = c,
+            onDismiss = { editingContact = null },
+            onSave = { alias ->
+                chat.setAlias(c.id, alias)
+                editingContact = null
+            },
+            onDelete = {
+                chat.removeContact(c.id)
+                editingContact = null
+                Toast.makeText(context, "친구를 삭제했습니다", Toast.LENGTH_SHORT).show()
+            },
+        )
+    }
+
+    if (confirmBulkDelete) {
+        val names = contacts.filter { it.id in selected }.map { it.displayName }
+        AlertDialog(
+            onDismissRequest = { confirmBulkDelete = false },
+            title = { Text("친구 ${names.size}명 삭제") },
+            text = {
+                Text(
+                    names.take(5).joinToString(", ") + (if (names.size > 5) " 외 ${names.size - 5}명" else "") +
+                        "\n\n친구 목록에서 삭제할까요? 대화방과 메시지는 그대로 남습니다."
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmBulkDelete = false
+                    val ids = selected.toList()
+                    scope.launch {
+                        runCatching { chat.removeContacts(ids) }
+                            .onSuccess { Toast.makeText(context, "친구 ${ids.size}명을 삭제했습니다", Toast.LENGTH_SHORT).show() }
+                            .onFailure { Toast.makeText(context, it.message, Toast.LENGTH_SHORT).show() }
+                        stopEditing()
+                    }
+                }) { Text("삭제", color = Red) }
+            },
+            dismissButton = { TextButton(onClick = { confirmBulkDelete = false }) { Text("취소") } },
         )
     }
 }
@@ -164,50 +267,151 @@ fun HomeScreen(
 @Composable
 private fun ContactsTab(
     contacts: List<Contact>,
+    editing: Boolean,
+    selected: List<String>,
+    onToggle: (String) -> Unit,
+    onEdit: (Contact) -> Unit,
     onChat: (String) -> Unit,
     onCall: (String, Boolean) -> Unit,
-    onRemove: (String) -> Unit,
 ) {
-    var removing by remember { mutableStateOf<Contact?>(null) }
     if (contacts.isEmpty()) {
-        EmptyText("+ 버튼으로 친구의 아이디를 추가하세요")
+        EmptyText("+ 버튼으로 친구의 아이디를 추가하거나\n오른쪽 위 QR 버튼으로 QR 코드를 주고받으세요")
         return
     }
     val online = contacts.count { it.online }
     LazyColumn(Modifier.fillMaxSize()) {
         item {
             Text(
-                "친구 ${contacts.size}명 · 접속 중 $online",
+                if (editing) "삭제할 친구를 고르거나 ✎ 를 눌러 별명을 바꾸세요" else "친구 ${contacts.size}명 · 접속 중 $online",
                 Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 fontSize = 13.sp,
             )
         }
         items(contacts, key = { it.id }) { c ->
+            val checked = c.id in selected
             ListItem(
-                modifier = Modifier.combinedClickable(onClick = { onChat(c.id) }, onLongClick = { removing = c }),
-                leadingContent = { Avatar(c.name, 44.dp, online = c.online) },
-                headlineContent = { Text(c.name, fontSize = 17.sp) },
-                supportingContent = { Text("@${c.id}" + if (c.online) " · 접속 중" else "", color = MaterialTheme.colorScheme.onSurfaceVariant) },
+                modifier = if (editing) {
+                    Modifier.clickable { onToggle(c.id) }
+                } else {
+                    Modifier.combinedClickable(onClick = { onChat(c.id) }, onLongClick = { onEdit(c) })
+                },
+                leadingContent = {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        if (editing) Checkbox(checked = checked, onCheckedChange = { onToggle(c.id) })
+                        Avatar(c.displayName, 44.dp, online = c.online)
+                    }
+                },
+                headlineContent = { Text(c.displayName, fontSize = 17.sp, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                supportingContent = {
+                    val parts = listOfNotNull(
+                        if (c.alias != null) c.name else null,
+                        "@${c.id}",
+                        if (c.online) "접속 중" else null,
+                    )
+                    Text(parts.joinToString(" · "), color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                },
                 trailingContent = {
-                    Row {
-                        IconButton(onClick = { onCall(c.id, false) }) { Icon(Icons.Default.Call, "음성통화", tint = Green) }
-                        IconButton(onClick = { onCall(c.id, true) }) { Icon(Icons.Default.Videocam, "영상통화", tint = Green) }
+                    if (editing) {
+                        IconButton(onClick = { onEdit(c) }) { Icon(Icons.Default.Edit, "${c.displayName} 편집") }
+                    } else {
+                        Row {
+                            IconButton(onClick = { onCall(c.id, false) }) { Icon(Icons.Default.Call, "음성통화", tint = Green) }
+                            IconButton(onClick = { onCall(c.id, true) }) { Icon(Icons.Default.Videocam, "영상통화", tint = Green) }
+                        }
                     }
                 },
             )
             HorizontalDivider()
         }
     }
-    removing?.let { c ->
-        AlertDialog(
-            onDismissRequest = { removing = null },
-            title = { Text("친구 삭제") },
-            text = { Text("${c.name}(@${c.id})님을 친구 목록에서 삭제할까요?") },
-            confirmButton = { TextButton(onClick = { onRemove(c.id); removing = null }) { Text("삭제") } },
-            dismissButton = { TextButton(onClick = { removing = null }) { Text("취소") } },
-        )
+}
+
+/** 친구 한 명 편집: 별명(나에게만 보이는 이름) 바꾸기, 친구 삭제 */
+@Composable
+private fun ContactEditDialog(
+    contact: Contact,
+    onDismiss: () -> Unit,
+    onSave: suspend (String) -> Unit,
+    onDelete: suspend () -> Unit,
+) {
+    var alias by remember { mutableStateOf(contact.alias.orEmpty()) }
+    var error by remember { mutableStateOf<String?>(null) }
+    var busy by remember { mutableStateOf(false) }
+    var confirmDelete by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
+
+    fun run(action: suspend () -> Unit) {
+        busy = true
+        scope.launch {
+            try {
+                action()
+            } catch (e: Exception) {
+                error = e.message
+            } finally {
+                busy = false
+            }
+        }
     }
+
+    if (confirmDelete) {
+        AlertDialog(
+            onDismissRequest = { confirmDelete = false },
+            title = { Text("친구 삭제") },
+            text = {
+                Column {
+                    Text("${contact.displayName}(@${contact.id})님을 친구 목록에서 삭제할까요? 대화방과 메시지는 그대로 남습니다.")
+                    error?.let { Spacer(Modifier.height(8.dp)); Text(it, color = MaterialTheme.colorScheme.error) }
+                }
+            },
+            confirmButton = { TextButton(enabled = !busy, onClick = { run(onDelete) }) { Text("삭제", color = Red) } },
+            dismissButton = { TextButton(onClick = { confirmDelete = false; error = null }) { Text("취소") } },
+        )
+        return
+    }
+
+    val trimmed = alias.trim()
+    val changed = trimmed != contact.alias.orEmpty()
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Avatar(trimmed.ifEmpty { contact.name }, 40.dp)
+                Spacer(Modifier.width(12.dp))
+                Column {
+                    Text(contact.name, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text("@${contact.id}", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+        },
+        text = {
+            Column {
+                OutlinedTextField(
+                    value = alias,
+                    onValueChange = { alias = it.filter { ch -> !ch.isISOControl() }.take(20); error = null },
+                    label = { Text("별명") },
+                    placeholder = { Text(contact.name) },
+                    supportingText = { Text(error ?: "나에게만 보이는 이름입니다. 비우면 원래 이름으로 보입니다") },
+                    isError = error != null,
+                    singleLine = true,
+                    trailingIcon = {
+                        if (alias.isNotEmpty()) IconButton(onClick = { alias = "" }) { Icon(Icons.Default.Close, "별명 지우기") }
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Spacer(Modifier.height(4.dp))
+                TextButton(onClick = { confirmDelete = true; error = null }, enabled = !busy) {
+                    Icon(Icons.Default.PersonRemove, null, tint = Red)
+                    Spacer(Modifier.width(8.dp))
+                    Text("친구 삭제", color = Red)
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(enabled = changed && !busy, onClick = { run { onSave(trimmed) } }) { Text("저장") }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("취소") } },
+    )
 }
 
 @Composable
@@ -256,7 +460,7 @@ private fun EmptyText(text: String) {
 }
 
 @Composable
-private fun AddContactDialog(onDismiss: () -> Unit, onAdd: suspend (String) -> Unit) {
+private fun AddContactDialog(onDismiss: () -> Unit, onAdd: suspend (String) -> Unit, onScanQr: () -> Unit) {
     var id by remember { mutableStateOf("") }
     var error by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
@@ -277,6 +481,12 @@ private fun AddContactDialog(onDismiss: () -> Unit, onAdd: suspend (String) -> U
                 error?.let {
                     Spacer(Modifier.height(8.dp))
                     Text(it, color = MaterialTheme.colorScheme.error)
+                }
+                Spacer(Modifier.height(8.dp))
+                OutlinedButton(onClick = onScanQr, modifier = Modifier.fillMaxWidth()) {
+                    Icon(Icons.Default.QrCodeScanner, null)
+                    Spacer(Modifier.width(8.dp))
+                    Text("QR 코드 스캔으로 추가")
                 }
             }
         },

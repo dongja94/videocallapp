@@ -17,6 +17,7 @@ import com.example.videocall.call.CallState
 import com.example.videocall.push.IncomingCall
 import com.example.videocall.push.Notifier
 import com.example.videocall.ui.AppRoot
+import com.example.videocall.ui.FriendQr
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
@@ -56,6 +57,7 @@ class MainActivity : ComponentActivity() {
                 intent.getLongExtra(Notifier.EXTRA_ROOM_ID, -1).takeIf { it >= 0 }?.let { NotificationAction.OpenRoom(it) }
             Notifier.ACTION_SHOW_INCOMING -> IncomingCall.from(intent)?.let { NotificationAction.ShowIncoming(it) }
             Notifier.ACTION_ACCEPT_CALL -> IncomingCall.from(intent)?.let { NotificationAction.AcceptCall(it) }
+            Intent.ACTION_VIEW -> FriendQr.parse(intent.dataString)?.let { NotificationAction.AddFriend(it) }
             else -> null
         } ?: return
         // 앱 프로세스가 새로 시작된 경우를 위해 수신 상태를 먼저 복원한다

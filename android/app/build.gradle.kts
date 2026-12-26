@@ -81,6 +81,9 @@ dependencies {
     // WebRTC (Google WebRTC 의 Android 빌드)
     implementation("io.getstream:stream-webrtc-android:1.3.8")
 
+    // QR 코드 (내 QR 표시 + 스캔으로 친구 추가)
+    implementation("com.journeyapps:zxing-android-embedded:4.3.0")
+
     // 푸시 알림
     implementation(platform("com.google.firebase:firebase-bom:33.12.0"))
     implementation("com.google.firebase:firebase-messaging")

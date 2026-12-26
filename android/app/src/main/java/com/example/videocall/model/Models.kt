@@ -5,7 +5,10 @@ import org.json.JSONObject
 
 data class User(val id: String, val name: String)
 
-data class Contact(val id: String, val name: String, val online: Boolean)
+/** [alias]: 내가 붙인 별명 (나에게만 보임). 목록에는 [displayName] 을 보여 준다. */
+data class Contact(val id: String, val name: String, val online: Boolean, val alias: String? = null) {
+    val displayName: String get() = alias ?: name
+}
 
 data class ActiveCall(val callType: String, val participants: List<String>) {
     val video: Boolean get() = callType == "video"
@@ -39,7 +42,12 @@ data class Message(
 
 fun JSONObject.toUser() = User(getString("id"), optString("name", getString("id")))
 
-fun JSONObject.toContact() = Contact(getString("id"), optString("name", getString("id")), optBoolean("online"))
+fun JSONObject.toContact() = Contact(
+    id = getString("id"),
+    name = optString("name", getString("id")),
+    online = optBoolean("online"),
+    alias = if (isNull("alias")) null else optString("alias").ifEmpty { null },
+)
 
 fun JSONObject.toMessage() = Message(
     id = getLong("id"),

@@ -213,8 +213,9 @@ setInterval(() => {
 //   GET    /api/me                     -> {user}
 //   POST   /api/me                     {name} -> {user}    표시 이름 변경
 //   POST   /api/me/password            {currentPassword, newPassword}  다른 기기의 로그인은 해제된다
-//   GET    /api/contacts               -> {contacts:[{id,name,online}]}
+//   GET    /api/contacts               -> {contacts:[{id,name,alias,online}]}   alias: 내가 붙인 별명 (없으면 null)
 //   POST   /api/contacts               {userId} -> {contact}
+//   POST   /api/contacts/:userId       {alias} -> {contact}   별명 바꾸기 (빈 문자열이면 지움)
 //   DELETE /api/contacts/:userId
 //   GET    /api/rooms                  -> {rooms:[room]}
 //   POST   /api/rooms                  {members:[id], name?, group?} -> {room}
@@ -361,9 +362,21 @@ async function handleApi(req, res, url, query) {
         return json(res, 200, { contact: { ...contact, online: isOnline(contact.id) } });
       }
     }
-    if ((m = url.match(/^\/api\/contacts\/([^/]+)$/)) && method === 'DELETE') {
-      store.removeContact(me.id, decodeURIComponent(m[1]));
-      return json(res, 200, { ok: true });
+    if ((m = url.match(/^\/api\/contacts\/([^/]+)$/))) {
+      const contactId = decodeURIComponent(m[1]);
+      if (method === 'DELETE') {
+        store.removeContact(me.id, contactId);
+        return json(res, 200, { ok: true });
+      }
+      if (method === 'POST') {
+        // 별명 바꾸기. 이름 없는 방은 별명으로 불리므로 그 친구와 함께 있는 방 정보를 다시 보낸다.
+        const body = await readJson(req);
+        const contact = store.setAlias(me.id, contactId, body.alias);
+        for (const room of store.roomsFor(me.id)) {
+          if (room.members.some((u) => u.id === contact.id)) pushRoom(room.id, [me.id]);
+        }
+        return json(res, 200, { contact: { ...contact, online: isOnline(contact.id) } });
+      }
     }
 
     // ---- 대화방 ----

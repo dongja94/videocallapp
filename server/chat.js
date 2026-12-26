@@ -3,6 +3,8 @@
 export const MAX_ROOM_MEMBERS = 50;
 export const MAX_MESSAGE_LENGTH = 2000;
 const ROOM_NAME_RE = /^[^\u0000-\u001f]{1,40}$/u;
+/** 친구 별명(나에게만 보이는 이름): 제어 문자를 뺀 1~20자 */
+const ALIAS_RE = /^[^\u0000-\u001f\u007f]{1,20}$/u;
 
 export class ChatError extends Error {
   constructor(code, message, status = 400) {
@@ -50,11 +52,19 @@ export class ChatStore {
       );
       CREATE INDEX IF NOT EXISTS messages_room ON messages(room_id, id);
     `);
+    // 예전 DB 에는 별명 열이 없다
+    if (!db.prepare('PRAGMA table_info(contacts)').all().some((c) => c.name === 'alias')) {
+      db.exec('ALTER TABLE contacts ADD COLUMN alias TEXT');
+    }
     const p = (sql) => db.prepare(sql);
     this.q = {
       user: p('SELECT id, name FROM users WHERE id = ?'),
-      contacts: p(`SELECT u.id, u.name FROM contacts c JOIN users u ON u.id = c.contact_id
-                   WHERE c.owner_id = ? ORDER BY u.name COLLATE NOCASE`),
+      contacts: p(`SELECT u.id, u.name, c.alias FROM contacts c JOIN users u ON u.id = c.contact_id
+                   WHERE c.owner_id = ? ORDER BY COALESCE(c.alias, u.name) COLLATE NOCASE`),
+      contact: p(`SELECT u.id, u.name, c.alias FROM contacts c JOIN users u ON u.id = c.contact_id
+                  WHERE c.owner_id = ? AND c.contact_id = ?`),
+      aliases: p('SELECT contact_id AS id, alias FROM contacts WHERE owner_id = ? AND alias IS NOT NULL'),
+      setAlias: p('UPDATE contacts SET alias = ? WHERE owner_id = ? AND contact_id = ?'),
       addContact: p('INSERT OR IGNORE INTO contacts (owner_id, contact_id, created_at) VALUES (?, ?, ?)'),
       removeContact: p('DELETE FROM contacts WHERE owner_id = ? AND contact_id = ?'),
       followers: p('SELECT owner_id AS id FROM contacts WHERE contact_id = ?'),
@@ -105,8 +115,9 @@ export class ChatStore {
   }
 
   // ---------------- 친구 ----------------
+  /** @returns {{id, name, alias}[]}  alias: 내가 붙인 별명 (없으면 null) */
   contacts(ownerId) {
-    return this.q.contacts.all(ownerId).map((r) => ({ id: r.id, name: r.name }));
+    return this.q.contacts.all(ownerId).map(toContact);
   }
 
   addContact(ownerId, contactId) {
@@ -114,7 +125,23 @@ export class ChatStore {
     if (!user) throw new ChatError('user_not_found', '해당 아이디의 사용자가 없습니다', 404);
     if (user.id === ownerId) throw new ChatError('self', '자기 자신은 친구로 추가할 수 없습니다');
     this.q.addContact.run(ownerId, user.id, Date.now());
-    return { id: user.id, name: user.name };
+    return toContact(this.q.contact.get(ownerId, user.id));
+  }
+
+  /** 친구 별명 바꾸기. 빈 문자열이나 null 이면 별명을 지운다. */
+  setAlias(ownerId, contactId, rawAlias) {
+    const id = String(contactId ?? '').trim().toLowerCase();
+    if (!this.q.contact.get(ownerId, id)) throw new ChatError('not_contact', '친구 목록에 없는 사용자입니다', 404);
+    const alias = typeof rawAlias === 'string' ? rawAlias.trim() : '';
+    if (rawAlias != null && typeof rawAlias !== 'string') throw new ChatError('invalid_alias', '잘못된 별명입니다');
+    if (alias && !ALIAS_RE.test(alias)) throw new ChatError('invalid_alias', '별명은 1~20자입니다');
+    this.q.setAlias.run(alias || null, ownerId, id);
+    return toContact(this.q.contact.get(ownerId, id));
+  }
+
+  /** ownerId 가 붙인 별명 contactId -> alias */
+  aliasesOf(ownerId) {
+    return new Map(this.q.aliases.all(ownerId).map((r) => [r.id, r.alias]));
   }
 
   removeContact(ownerId, contactId) {
@@ -219,9 +246,12 @@ export class ChatStore {
     const others = members.filter((m) => m.id !== viewerId);
     let name = room.name;
     if (!name) {
+      // 이름 없는 방은 상대 이름으로 부른다. 내가 별명을 붙인 친구는 별명으로.
+      const aliases = this.aliasesOf(viewerId);
+      const nameOf = (m) => aliases.get(m.id) ?? m.name;
       name = room.is_group
-        ? others.map((m) => m.name).slice(0, 4).join(', ') + (others.length > 4 ? ` 외 ${others.length - 4}명` : '')
-        : others[0]?.name ?? '(알 수 없음)';
+        ? others.map(nameOf).slice(0, 4).join(', ') + (others.length > 4 ? ` 외 ${others.length - 4}명` : '')
+        : (others[0] && nameOf(others[0])) ?? '(알 수 없음)';
     }
     const last = this.q.lastMessage.get(room.id);
     return {
@@ -269,4 +299,8 @@ function toMessage(r) {
     body: r.body,
     createdAt: r.created_at,
   };
+}
+
+function toContact(r) {
+  return { id: r.id, name: r.name, alias: r.alias ?? null };
 }

@@ -69,6 +69,8 @@ sealed interface NotificationAction {
     data class OpenRoom(val roomId: Long) : NotificationAction
     data class ShowIncoming(val call: IncomingCall) : NotificationAction
     data class AcceptCall(val call: IncomingCall) : NotificationAction
+    /** 친구 추가 QR 링크로 열림 */
+    data class AddFriend(val userId: String) : NotificationAction
 }
 
 class Prefs(context: Context) {
