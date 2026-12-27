@@ -4,6 +4,7 @@ import android.util.Log
 import com.example.videocall.model.Contact
 import com.example.videocall.model.Message
 import com.example.videocall.model.Room
+import com.example.videocall.model.UserResult
 import com.example.videocall.model.mapObjects
 import com.example.videocall.model.toActiveCall
 import com.example.videocall.model.toContact
@@ -148,6 +149,17 @@ class ChatRepository(private val api: ApiClient, private val signaling: Signalin
         return c
     }
 
+    /** 친구 추가용 사용자 검색 (아이디 앞부분 또는 이름 일부, 2자 이상) */
+    suspend fun searchUsers(query: String): List<UserResult> {
+        val q = query.trim()
+        if (q.length < 2) return emptyList()
+        val arr = api.get("/api/users/search?q=" + java.net.URLEncoder.encode(q, "UTF-8")).getJSONArray("users")
+        return (0 until arr.length()).map { i ->
+            val u = arr.getJSONObject(i)
+            UserResult(u.getString("id"), u.getString("name"), u.optBoolean("contact"))
+        }
+    }
+
     /** 1:1 대화방 열기 (없으면 만든다) */
     suspend fun openDirect(userId: String): Room =
         upsertRoom(api.post("/api/rooms", JSONObject().put("members", JSONArray(listOf(userId)))).getJSONObject("room").toRoom())
@@ -165,6 +177,13 @@ class ChatRepository(private val api: ApiClient, private val signaling: Signalin
     /** 회의/초대 링크 코드로 방에 들어가기 */
     suspend fun joinByCode(code: String): Room =
         upsertRoom(api.post("/api/meetings/$code/join").getJSONObject("room").toRoom())
+
+    /** 회의방 만들기 (초대 링크 포함). 이름을 비우면 서버가 "OOO님의 회의"로 정한다 */
+    suspend fun createMeeting(name: String): Room {
+        val body = JSONObject()
+        if (name.isNotBlank()) body.put("name", name.trim())
+        return upsertRoom(api.post("/api/meetings", body).getJSONObject("room").toRoom())
+    }
 
     /** 단체방 초대 링크 만들기 (이미 있으면 새 코드로 바뀐다) */
     suspend fun createLink(roomId: Long): Room =

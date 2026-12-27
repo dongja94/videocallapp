@@ -85,3 +85,6 @@ fun JSONObject.toRoom(): Room {
 
 fun <T> JSONArray?.mapObjects(transform: (JSONObject) -> T): List<T> =
     if (this == null) emptyList() else (0 until length()).map { transform(getJSONObject(it)) }
+
+/** 사용자 검색 결과. contact: 이미 내 친구인지 */
+data class UserResult(val id: String, val name: String, val contact: Boolean)

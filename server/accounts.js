@@ -67,19 +67,31 @@ export class Accounts {
     if (!this.db.prepare('PRAGMA table_info(users)').all().some((c) => c.name === 'is_guest')) {
       this.db.exec('ALTER TABLE users ADD COLUMN is_guest INTEGER NOT NULL DEFAULT 0');
     }
+    // 사용자 검색에 나올지 (기본: 나옴)
+    if (!this.db.prepare('PRAGMA table_info(users)').all().some((c) => c.name === 'searchable')) {
+      this.db.exec('ALTER TABLE users ADD COLUMN searchable INTEGER NOT NULL DEFAULT 1');
+    }
     this.q = {
       insertUser: this.db.prepare('INSERT INTO users (id, name, password_hash, created_at) VALUES (?, ?, ?, ?)'),
       insertGuest: this.db.prepare(
         'INSERT INTO users (id, name, password_hash, created_at, is_guest) VALUES (?, ?, \'guest\', ?, 1)'
       ),
-      getUser: this.db.prepare('SELECT id, name, password_hash FROM users WHERE id = ?'),
+      getUser: this.db.prepare('SELECT id, name, password_hash, searchable FROM users WHERE id = ?'),
       insertSession: this.db.prepare('INSERT INTO sessions (token_hash, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)'),
       getSession: this.db.prepare(
-        'SELECT u.id, u.name, u.is_guest FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ? AND s.expires_at > ?'
+        'SELECT u.id, u.name, u.is_guest, u.searchable FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ? AND s.expires_at > ?'
       ),
       deleteSession: this.db.prepare('DELETE FROM sessions WHERE token_hash = ?'),
       deleteOtherSessions: this.db.prepare('DELETE FROM sessions WHERE user_id = ? AND token_hash <> ?'),
       updateName: this.db.prepare('UPDATE users SET name = ? WHERE id = ?'),
+      updateSearchable: this.db.prepare('UPDATE users SET searchable = ? WHERE id = ?'),
+      // 아이디가 q 로 시작하거나 이름에 q 가 들어간 사용자. 아이디가 정확히 같으면 맨 앞, 다음은 아이디 앞부분 일치
+      searchUsers: this.db.prepare(`
+        SELECT id, name FROM users
+        WHERE is_guest = 0 AND searchable = 1 AND id <> :me
+          AND (id LIKE :prefix ESCAPE '\\' OR name LIKE :contains ESCAPE '\\')
+        ORDER BY (id = :exact) DESC, (id LIKE :prefix ESCAPE '\\') DESC, length(name), name, id
+        LIMIT :limit`),
       updatePassword: this.db.prepare('UPDATE users SET password_hash = ? WHERE id = ?'),
       purgeSessions: this.db.prepare('DELETE FROM sessions WHERE expires_at <= ?'),
     };
@@ -125,7 +137,7 @@ export class Accounts {
       if (String(e.message).includes('UNIQUE')) throw new AccountError('id_taken', '이미 사용 중인 아이디입니다', 409);
       throw e;
     }
-    return this.createSession({ id, name, guest: false });
+    return this.createSession({ id, name, guest: false, searchable: true });
   }
 
   async login(rawId, password) {
@@ -135,7 +147,7 @@ export class Accounts {
     if (!row || !ok) {
       throw new AccountError('bad_credentials', '아이디 또는 비밀번호가 올바르지 않습니다', 401);
     }
-    return this.createSession({ id: row.id, name: row.name, guest: false });
+    return this.createSession({ id: row.id, name: row.name, guest: false, searchable: row.searchable !== 0 });
   }
 
   createSession(user, ttlMs = SESSION_DAYS * 86400_000) {
@@ -169,7 +181,10 @@ export class Accounts {
   userForToken(token) {
     if (typeof token !== 'string' || !token) return null;
     const row = this.q.getSession.get(hashToken(token), Date.now());
-    return row ? { id: row.id, name: row.name, guest: !!row.is_guest } : null;
+    if (!row) return null;
+    return row.is_guest
+      ? { id: row.id, name: row.name, guest: true }
+      : { id: row.id, name: row.name, guest: false, searchable: row.searchable !== 0 };
   }
 
   /** 만료된 세션 정리 */
@@ -183,6 +198,32 @@ export class Accounts {
     Accounts.checkName(name);
     this.q.updateName.run(name, userId);
     return { id: userId, name };
+  }
+
+  /** 사용자 검색에 나올지 설정 */
+  setSearchable(userId, searchable) {
+    if (typeof searchable !== 'boolean') {
+      throw new AccountError('invalid_searchable', 'searchable 은 true/false 여야 합니다');
+    }
+    this.q.updateSearchable.run(searchable ? 1 : 0, userId);
+  }
+
+  /**
+   * 친구 추가용 사용자 검색: 아이디 앞부분이나 이름 일부로 찾는다.
+   * 손님, 검색을 끈 사용자, 자기 자신은 나오지 않는다. 2자 미만이면 빈 목록.
+   * @returns {{id, name}[]}
+   */
+  search(meId, rawQuery, limit = 20) {
+    const q = typeof rawQuery === 'string' ? rawQuery.trim().slice(0, 40) : '';
+    if (q.length < 2) return [];
+    const like = q.replace(/[\\%_]/g, (c) => '\\' + c);
+    return this.q.searchUsers.all({
+      me: meId,
+      exact: q.toLowerCase(),
+      prefix: like.toLowerCase() + '%',
+      contains: '%' + like + '%',
+      limit,
+    }).map((r) => ({ id: r.id, name: r.name }));
   }
 
   /** 비밀번호 변경. 현재 세션(token)만 남기고 다른 기기의 로그인 세션은 모두 지운다. */

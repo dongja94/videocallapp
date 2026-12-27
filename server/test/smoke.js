@@ -349,7 +349,7 @@ try {
   step = '프로필';
   assert.equal((await api('POST', '/api/me', { name: '  ' }, tA)).body.error, 'invalid_name');
   r = await api('POST', '/api/me', { name: ' 앨리스2 ' }, tA);
-  assert.deepEqual(r.body.user, { id: 'alice', name: '앨리스2' });
+  assert.deepEqual(r.body.user, { id: 'alice', name: '앨리스2', guest: false, searchable: true });
   assert.deepEqual((await A2.next('profile')).user, { id: 'alice', name: '앨리스2' });
   assert.deepEqual((await D.next('profile')).user, { id: 'alice', name: '앨리스2' }, '같은 방 멤버에게 알림');
   await D.next('room', (m) => m.room.id === group.id && m.room.members.some((u) => u.name === '앨리스2'));
@@ -497,7 +497,30 @@ try {
   assert.equal(r.body.room.inviteCode, null);
   assert.equal((await api('GET', `/api/meetings/${code}`)).status, 404, '끈 링크는 쓸 수 없음');
 
-  console.log('✔ 서버 스모크 테스트 통과 (계정/친구/대화방/메시지/다자간 통화/푸시/여러 기기/회의방/손님)');
+  step = '사용자 검색';
+  const search = async (q, t) => (await api('GET', `/api/users/search?q=${encodeURIComponent(q)}`, null, t)).body;
+  r = await search('bob', tA);
+  assert.deepEqual(r.users, [{ id: 'bob_1', name: '밥', contact: true }], '아이디 앞부분 + 친구 표시');
+  assert.deepEqual((await search('프랭', tA)).users, [{ id: 'frank', name: '프랭크', contact: false }], '이름 일부');
+  assert.deepEqual((await search('b', tA)).users, [], '2자 미만은 빈 목록');
+  assert.deepEqual((await search('alice', tA)).users, [], '자기 자신은 안 나옴');
+  assert.deepEqual((await search('%%', tA)).users, [], 'LIKE 와일드카드는 글자 그대로');
+  assert.ok(!(await search('손님', tA)).users.length, '손님은 안 나옴');
+  assert.equal((await api('GET', '/api/users/search?q=bob', null, tG)).body.error, 'guest_forbidden');
+  r = await api('GET', '/api/me', null, tF);
+  assert.equal(r.body.user.searchable, true, '기본은 검색 허용');
+  r = await api('POST', '/api/me', { searchable: false }, tF);
+  assert.deepEqual(r.body.user, { id: 'frank', name: '프랭크', guest: false, searchable: false });
+  assert.deepEqual((await search('frank', tA)).users, [], '검색을 끄면 안 나옴');
+  assert.equal((await api('POST', '/api/contacts', { userId: 'frank' }, tA)).status, 200, '검색을 꺼도 아이디로는 추가 가능');
+  assert.equal((await api('GET', '/api/me', null, tF)).body.user.searchable, false, '설정이 저장됨');
+  assert.equal((await api('POST', '/api/me', { searchable: 'no' }, tF)).body.error, 'invalid_searchable');
+  r = await api('POST', '/api/me', { searchable: true }, tF);
+  assert.equal(r.body.user.searchable, true);
+  assert.equal(r.body.user.name, '프랭크', '설정만 바꾸면 이름은 그대로');
+  assert.deepEqual((await search('frank', tA)).users, [{ id: 'frank', name: '프랭크', contact: true }]);
+
+  console.log('✔ 서버 스모크 테스트 통과 (계정/친구/대화방/메시지/다자간 통화/푸시/여러 기기/회의방/손님/사용자 검색)');
   for (const x of [A2, D, E1, E3, F, G]) x.ws.close();
 } catch (e) {
   console.error(`✘ 테스트 실패 [${step}]:`, e.message);

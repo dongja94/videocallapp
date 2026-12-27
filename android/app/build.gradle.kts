@@ -22,12 +22,16 @@ android {
         applicationId = "com.example.videocall"
         minSdk = 26
         targetSdk = 35
-        versionCode = 2
-        versionName = "1.1"
+        versionCode = 3
+        versionName = "1.2"
 
-        // 서버 주소 (REST API 와 WebSocket)
-        buildConfigField("String", "SERVER_URL", "\"https://chat.begentgroup.com\"")
-        buildConfigField("String", "WS_URL", "\"wss://chat.begentgroup.com/ws\"")
+        // 서버 주소 (REST API 와 WebSocket). 테스트 서버로 빌드하려면 -PserverUrl=http://10.0.2.2:8080
+        val serverUrl = (findProperty("serverUrl") as String? ?: "https://chat.begentgroup.com").trimEnd('/')
+        val wsUrl = serverUrl.replaceFirst(Regex("^http"), "ws") + "/ws"
+        buildConfigField("String", "SERVER_URL", "\"$serverUrl\"")
+        buildConfigField("String", "WS_URL", "\"$wsUrl\"")
+        // http 테스트 서버일 때만 평문 통신을 허용한다
+        manifestPlaceholders["cleartext"] = serverUrl.startsWith("http://").toString()
     }
 
     // 릴리스 서명: android/keystore.properties (storeFile, storePassword, keyAlias, keyPassword)

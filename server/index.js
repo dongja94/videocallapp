@@ -297,7 +297,8 @@ setInterval(() => {
 //   POST   /api/login                  {userId, password}        -> {token, user}
 //   POST   /api/logout
 //   GET    /api/me                     -> {user}
-//   POST   /api/me                     {name} -> {user}    표시 이름 변경
+//   POST   /api/me                     {name?, searchable?} -> {user}    표시 이름 변경, 사용자 검색에 나올지 설정
+//   GET    /api/users/search?q=        -> {users:[{id,name,contact}]}  아이디 앞부분/이름 일부로 검색 (2자 이상, 최대 20명)
 //   POST   /api/me/password            {currentPassword, newPassword}  다른 기기의 로그인은 해제된다
 //   GET    /api/contacts               -> {contacts:[{id,name,alias,online}]}   alias: 내가 붙인 별명 (없으면 null)
 //   POST   /api/contacts               {userId} -> {contact}
@@ -448,12 +449,19 @@ async function handleApi(req, res, url, query) {
     if (method === 'GET' && url === '/api/me') return json(res, 200, { user: me });
     if (method === 'POST' && url === '/api/me') {
       const body = await readJson(req);
-      const user = accounts.updateName(me.id, body.name);
-      if (user.name !== me.name) {
-        log(`이름 변경: ${me.id} ${me.name} -> ${user.name}`);
-        broadcastProfile(user);
+      let { name, searchable } = me;
+      if (body.searchable !== undefined) {
+        accounts.setSearchable(me.id, body.searchable);
+        searchable = body.searchable;
       }
-      return json(res, 200, { user });
+      if (body.name !== undefined) {
+        name = accounts.updateName(me.id, body.name).name;
+        if (name !== me.name) {
+          log(`이름 변경: ${me.id} ${me.name} -> ${name}`);
+          broadcastProfile({ id: me.id, name });
+        }
+      }
+      return json(res, 200, { user: { id: me.id, name, guest: false, searchable } });
     }
     if (method === 'POST' && url === '/api/me/password') {
       if (rateLimited(clientIp(req))) {
@@ -484,6 +492,13 @@ async function handleApi(req, res, url, query) {
       const body = await readJson(req);
       push.unregister(me.id, body.token);
       return json(res, 200, { ok: true });
+    }
+
+    // ---- 사용자 검색 ----
+    if (method === 'GET' && url === '/api/users/search') {
+      const contacts = new Set(store.contacts(me.id).map((c) => c.id));
+      const users = accounts.search(me.id, query.get('q')).map((u) => ({ ...u, contact: contacts.has(u.id) }));
+      return json(res, 200, { users });
     }
 
     // ---- 친구 ----

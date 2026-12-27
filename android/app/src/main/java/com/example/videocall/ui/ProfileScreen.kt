@@ -1,5 +1,9 @@
 package com.example.videocall.ui
 
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.material3.Switch
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.Row
 import android.widget.Toast
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -67,6 +71,11 @@ fun ProfileScreen(session: Session, auth: AuthRepository, onBack: () -> Unit) {
     var pwError by remember { mutableStateOf<String?>(null) }
 
     var confirmLogout by remember { mutableStateOf(false) }
+
+    // 사용자 검색에 내 계정 표시 (null: 아직 불러오는 중)
+    var searchable by remember { mutableStateOf<Boolean?>(null) }
+    var searchableBusy by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) { searchable = runCatching { auth.isSearchable() }.getOrNull() }
 
     val trimmed = name.trim()
     val nameValid = trimmed.length in 1..20 && trimmed.all { it.isLetterOrDigit() || it in "_. -" }
@@ -162,6 +171,42 @@ fun ProfileScreen(session: Session, auth: AuthRepository, onBack: () -> Unit) {
                 },
                 modifier = Modifier.fillMaxWidth(),
             ) { Text(if (pwBusy) "변경하는 중..." else "비밀번호 변경") }
+
+            HorizontalDivider(Modifier.padding(vertical = 8.dp))
+
+            SectionTitle("개인정보")
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text("사용자 검색에 내 계정 표시")
+                    Text(
+                        "끄면 다른 사람이 이름이나 아이디로 검색해도 나오지 않습니다. 정확한 아이디나 QR 코드로는 계속 친구 추가할 수 있습니다",
+                        fontSize = 13.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Spacer(Modifier.width(12.dp))
+                Switch(
+                    checked = searchable ?: true,
+                    enabled = searchable != null && !searchableBusy,
+                    onCheckedChange = { on ->
+                        searchableBusy = true
+                        scope.launch {
+                            try {
+                                searchable = auth.setSearchable(on)
+                                Toast.makeText(
+                                    context,
+                                    if (searchable == true) "이제 사용자 검색에 내 계정이 나옵니다" else "사용자 검색에 내 계정이 나오지 않습니다",
+                                    Toast.LENGTH_SHORT,
+                                ).show()
+                            } catch (e: Exception) {
+                                Toast.makeText(context, e.message, Toast.LENGTH_SHORT).show()
+                            } finally {
+                                searchableBusy = false
+                            }
+                        }
+                    },
+                )
+            }
 
             HorizontalDivider(Modifier.padding(vertical = 8.dp))
 

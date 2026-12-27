@@ -84,6 +84,14 @@ class AuthRepository(
         setName(user.getString("id"), user.getString("name"))
     }
 
+    /** 사용자 검색에 내 계정이 나오는지 (서버에서 현재 값을 받아 온다) */
+    suspend fun isSearchable(): Boolean =
+        authed("/api/me", JSONObject()).getJSONObject("user").optBoolean("searchable", true)
+
+    /** 사용자 검색에 내 계정을 보일지 설정. 바뀐 값을 돌려준다 */
+    suspend fun setSearchable(searchable: Boolean): Boolean =
+        authed("/api/me", JSONObject().put("searchable", searchable)).getJSONObject("user").optBoolean("searchable", searchable)
+
     /** 비밀번호 변경. 이 기기의 로그인은 유지되고 다른 기기는 로그아웃된다. */
     suspend fun changePassword(currentPassword: String, newPassword: String) {
         authed("/api/me/password", JSONObject().put("currentPassword", currentPassword).put("newPassword", newPassword))

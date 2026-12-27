@@ -20,6 +20,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -48,6 +49,7 @@ fun AppRoot(app: VideoCallApp) {
     val scope = rememberCoroutineScope()
     val requirePermissions = rememberPermissionGate()
     var route by remember { mutableStateOf<Route>(Route.Home) }
+    val homeTab = rememberSaveable { mutableStateOf(1) }
     val pending by app.pendingAction.collectAsStateWithLifecycle()
     val foreground by app.foreground.collectAsStateWithLifecycle()
 
@@ -95,7 +97,7 @@ fun AppRoot(app: VideoCallApp) {
             is NotificationAction.AddFriend -> confirmAddFriend = action.userId
             is NotificationAction.JoinMeeting -> scope.launch {
                 runCatching { app.chat.joinByCode(action.code) }
-                    .onSuccess { route = Route.Chat(it.id) }
+                    .onSuccess { homeTab.value = if (it.meeting) 2 else 1; route = Route.Chat(it.id) }
                     .onFailure { Toast.makeText(context, it.message, Toast.LENGTH_SHORT).show() }
             }
             is NotificationAction.ShowIncoming -> Unit // 수신 화면은 통화 상태로 표시됨
@@ -183,6 +185,12 @@ fun AppRoot(app: VideoCallApp) {
                 onProfile = { route = Route.Profile },
                 onMyQr = { route = Route.MyQr },
                 onScanQr = scanFriendQr,
+                tabState = homeTab,
+                onStartMeeting = { room ->
+                    // 통화 화면을 닫으면 회의방으로 돌아오도록 먼저 방을 연다
+                    route = Route.Chat(room.id)
+                    startOrJoinCall(room, true)
+                },
                 notice = notice?.first,
                 onNotice = notice?.second,
             )

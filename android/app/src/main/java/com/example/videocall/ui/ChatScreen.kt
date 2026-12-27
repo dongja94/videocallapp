@@ -22,6 +22,7 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.ExitToApp
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Call
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PersonAdd
@@ -139,6 +140,13 @@ fun ChatScreen(
                                             }
                                         },
                                     )
+                                    room.inviteCode?.let { code ->
+                                        DropdownMenuItem(
+                                            text = { Text("초대 링크 복사") },
+                                            leadingIcon = { Icon(Icons.Default.ContentCopy, null) },
+                                            onClick = { menu = false; copyInviteLink(context, code) },
+                                        )
+                                    }
                                     DropdownMenuItem(
                                         text = { Text("친구 초대") },
                                         leadingIcon = { Icon(Icons.Default.PersonAdd, null) },
@@ -272,14 +280,4 @@ private fun TimeLabel(m: Message) {
         color = MaterialTheme.colorScheme.onSurfaceVariant,
         modifier = Modifier.padding(horizontal = 6.dp),
     )
-}
-
-/** 초대 링크를 다른 앱(메신저, 메일 등)으로 보낸다 */
-private fun shareInviteLink(context: android.content.Context, roomName: String, code: String, meeting: Boolean) {
-    val url = "${com.example.videocall.BuildConfig.SERVER_URL}/m/$code"
-    val text = if (meeting) "[$roomName] 회의에 참여하세요\n$url" else "[$roomName] 대화방 초대 링크\n$url"
-    val send = android.content.Intent(android.content.Intent.ACTION_SEND)
-        .setType("text/plain")
-        .putExtra(android.content.Intent.EXTRA_TEXT, text)
-    context.startActivity(android.content.Intent.createChooser(send, "초대 링크 보내기"))
 }

@@ -43,8 +43,9 @@ ssh guest 'cd /opt/videocall/deploy && sudo docker compose up -d --build'
 | POST | `/api/login` | `{userId, password}` → `{token, user}` |
 | POST | `/api/logout` | 헤더 `Authorization: Bearer <token>` |
 | GET | `/api/me` | → `{user}` |
-| POST | `/api/me` | `{name}` → `{user}` 표시 이름 변경. 친구와 대화 상대에게 `profile` 이벤트와 갱신된 방 정보를 보냄 |
+| POST | `/api/me` | `{name?, searchable?}` → `{user}` 표시 이름 변경(친구와 대화 상대에게 `profile` 이벤트와 갱신된 방 정보를 보냄), 사용자 검색에 나올지 설정(기본 `true`) |
 | POST | `/api/me/password` | `{currentPassword, newPassword}` 비밀번호 변경. 지금 기기의 로그인만 남기고 다른 기기는 로그아웃 |
+| GET | `/api/users/search?q=` | 친구 추가용 사용자 검색 → `{users:[{id, name, contact}]}`. 아이디 앞부분이나 이름 일부, 2자 이상, 최대 20명. 손님, 검색을 끈 사용자, 나 자신은 나오지 않음 (검색을 꺼도 정확한 아이디로는 추가 가능) |
 | GET / POST | `/api/contacts` | 친구 목록 `[{id, name, alias, online}]` / `{userId}`로 친구 추가 |
 | POST | `/api/contacts/:id` | `{alias}` 친구 별명 변경(나에게만 보임, 1~20자, 빈 문자열이면 지움). 이름 없는 방은 별명으로 표시되므로 그 친구와 함께 있는 방 정보를 다시 보냄 |
 | DELETE | `/api/contacts/:id` | 친구 삭제 |
@@ -117,7 +118,7 @@ npm run icon                 # 아이콘 다시 만들기 (desktop/build, deskto
 - 입장할 때 영상/음성/채팅만 중에서 고릅니다. 통화 화면에서 마이크, 카메라, 화면 공유, 채팅 패널, 초대 링크를 씁니다.
 - 회원이 링크로 들어오면 그 방이 자기 대화 목록에 남아 나중에도 채팅할 수 있습니다.
 - 일반 단체방도 초대 링크(🔗)를 만들 수 있습니다. 단체방 링크는 회원만 들어올 수 있습니다.
-- Android: 단체방/회의방 메뉴의 "초대 링크 공유"로 링크를 보내고, `videocall://meet/<코드>` 링크(웹 페이지의 "앱으로 열기")로 회의에 들어갑니다. 회의 만들기와 손님 입장은 웹/PC에서 합니다.
+- Android: 아래쪽 **회의** 탭에서 "새 회의"로 회의를 만들고(만든 뒤 링크 공유/복사, 바로 시작), "링크로 참여"에 링크나 코드를 붙여 넣어 들어갑니다. 단체방/회의방 메뉴의 "초대 링크 공유"/"초대 링크 복사"로 링크를 보내고, `videocall://meet/<코드>` 링크(웹 페이지의 "앱으로 열기")로도 회의에 들어갑니다. 손님 입장은 웹에서 합니다.
 
 ## 2. 앱 빌드 및 설치
 
@@ -126,6 +127,7 @@ Android Studio에서 `android/` 폴더를 열고 실행합니다. 명령줄로 �
 ```bash
 cd android
 ./gradlew assembleDebug      # 결과: app/build/outputs/apk/debug/app-debug.apk
+./gradlew assembleDebug -PserverUrl=http://10.0.2.2:8080   # 테스트 서버(에뮬레이터에서 본 PC의 localhost)로 빌드, http 허용
 adb install -r app/build/outputs/apk/debug/app-debug.apk
 ```
 
@@ -207,7 +209,7 @@ docker compose up -d
 - TURN 중계 포트가 41개(49160-49200)라서 TURN을 거치는 동시 연결(참가자 쌍)은 약 20개까지입니다. 늘리려면 포트 범위를 넓히세요.
 - 메시 방식이라 참가자가 N명이면 각 기기가 영상을 N-1번 인코딩해서 올려 보냅니다. 영상은 6명 정도가 한계입니다. 더 큰 통화가 필요하면 SFU(mediasoup, LiveKit 등)로 바꿔야 합니다.
 - 회의 통화도 같은 메시 방식이라 영상은 최대 6명, 음성은 8명입니다(회의방 멤버는 50명까지 들어올 수 있지만 통화는 이 인원까지).
-- Android 앱에는 화면 공유와 회의 만들기가 없습니다. 웹/PC에서 공유한 화면은 Android에서도 보입니다.
+- Android 앱에는 화면 공유가 없습니다. 웹/PC에서 공유한 화면은 Android에서도 보입니다.
 - PC 앱은 Windows용 설치 파일만 만듭니다. 자동 업데이트는 없지만 화면(웹 클라이언트)은 서버에서 받아 오므로 서버 배포만으로 대부분 바뀝니다.
 - TURN을 거치는 그룹 통화는 참가자 쌍마다 중계 포트를 쓰므로 TURN 포트 범위를 더 빨리 소모합니다.
 - 사진/파일 전송은 아직 없습니다. 알림에서 바로 답장하는 기능도 없습니다.

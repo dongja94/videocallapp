@@ -832,22 +832,85 @@ setupComposer($('callComposer'), $('callMsgInput'), () => S.call?.roomId);
 // 대화상자: 친구, 단체방, 회의, 링크, 설정
 // ====================================================================
 function addContactDialog() {
+  const addFriend = async (userId) => {
+    const { contact } = await api('POST', '/api/contacts', { userId });
+    S.contacts = [...S.contacts.filter((c) => c.id !== contact.id), contact].sort(byContactName);
+    renderList();
+    toast(`${contact.alias || contact.name}님을 친구로 추가했습니다`);
+    return contact;
+  };
   modal({
     title: '친구 추가',
-    content: `<input id="mContactId" placeholder="친구 아이디" maxlength="20" autocomplete="off"><div class="error"></div>`,
+    content: `<input id="mContactQ" placeholder="아이디 또는 이름으로 검색" maxlength="40" autocomplete="off">
+      <div id="mResults" class="searchResults"><div class="sub">두 글자 이상 입력하면 사용자를 찾습니다. 검색을 꺼 둔 사용자는 정확한 아이디로 추가하세요.</div></div>
+      <div class="error"></div>`,
     buttons: [
-      { label: '취소', value: null },
+      { label: '닫기', value: null },
       {
-        label: '추가', cls: 'primary',
+        label: '아이디로 추가', cls: 'primary',
         onClick: async (root) => {
-          const { contact } = await api('POST', '/api/contacts', { userId: root.querySelector('#mContactId').value.trim() });
-          S.contacts = [...S.contacts.filter((c) => c.id !== contact.id), contact].sort(byContactName);
-          renderList();
-          toast(`${contact.alias || contact.name}님을 친구로 추가했습니다`);
+          const id = root.querySelector('#mContactQ').value.trim().toLowerCase();
+          if (!id) throw new Error('친구 아이디를 입력하세요');
+          await addFriend(id);
         },
       },
     ],
-    onOpen: (root) => root.querySelector('#mContactId').addEventListener('keydown', (e) => { if (e.key === 'Enter') root.querySelector('.btns .primary').click(); }),
+    onOpen: (root) => {
+      const input = root.querySelector('#mContactQ');
+      const list = root.querySelector('#mResults');
+      const err = root.querySelector('.error');
+      let timer = 0;
+      let seq = 0;
+      const render = (q, users) => {
+        if (!users.length) {
+          list.innerHTML = `<div class="sub">'${esc(q)}'에 맞는 사용자가 없습니다. 정확한 아이디를 알면 [아이디로 추가]를 누르세요.</div>`;
+          return;
+        }
+        list.innerHTML = users.map((u) => `<div class="item" data-id="${esc(u.id)}">${avatar(u.name, { size: 'sm' })}
+          <div class="grow"><div class="title ellipsis">${esc(u.name)}</div><div class="sub ellipsis">@${esc(u.id)}</div></div>
+          ${u.contact ? '<span class="sub">친구</span>' : '<button class="primary">추가</button>'}</div>`).join('');
+        list.querySelectorAll('.item button').forEach((btn) => {
+          btn.onclick = async () => {
+            const row = btn.closest('.item');
+            btn.disabled = true;
+            err.textContent = '';
+            try {
+              await addFriend(row.dataset.id);
+              btn.outerHTML = '<span class="sub">친구</span>';
+            } catch (e) {
+              err.textContent = e.message;
+              btn.disabled = false;
+            }
+          };
+        });
+      };
+      input.addEventListener('input', () => {
+        clearTimeout(timer);
+        const q = input.value.trim();
+        err.textContent = '';
+        if (q.length < 2) {
+          seq++;
+          list.innerHTML = '<div class="sub">두 글자 이상 입력하면 사용자를 찾습니다.</div>';
+          return;
+        }
+        timer = setTimeout(async () => {
+          const my = ++seq;
+          try {
+            const { users } = await api('GET', `/api/users/search?q=${encodeURIComponent(q)}`);
+            if (my === seq) render(q, users);
+          } catch (e) {
+            if (my === seq) err.textContent = e.message;
+          }
+        }, 250);
+      });
+      input.addEventListener('keydown', (e) => {
+        if (e.key !== 'Enter') return;
+        // 검색 결과가 하나뿐이면 그 사람을, 아니면 입력한 아이디를 추가한다
+        const only = list.querySelectorAll('.item button');
+        if (list.querySelectorAll('.item').length === 1 && only.length === 1) only[0].click();
+        else root.querySelector('.btns .primary').click();
+      });
+    },
   });
 }
 
@@ -1069,11 +1132,15 @@ function prejoin(roomId) {
 async function settingsDialog() {
   const s = bridge ? await bridge.getSettings().catch(() => ({})) : null;
   const guest = S.me.guest;
+  // 검색 표시 설정은 다른 기기에서 바뀌었을 수 있어 새로 받아 온다
+  const me = guest ? S.me : (await api('GET', '/api/me').catch(() => null))?.user || S.me;
   const html = `
     <div class="row" style="gap:14px">${avatar(S.me.name, { size: 'lg' })}<div><div style="font-size:18px;font-weight:700">${esc(S.me.name)}</div><div class="sub">${guest ? '손님' : '@' + esc(S.me.id)}</div></div></div>
     ${guest ? '' : `<hr><b>이름</b><div class="row"><input id="mName" maxlength="20" value="${esc(S.me.name)}"><button id="mSaveName">저장</button></div>
     <b>비밀번호 변경</b><input id="mPw0" type="password" placeholder="현재 비밀번호" autocomplete="current-password">
     <input id="mPw1" type="password" placeholder="새 비밀번호 (8자 이상)" autocomplete="new-password"><div class="row"><span class="sub grow">바꾸면 다른 기기에서는 로그아웃됩니다</span><button id="mSavePw">변경</button></div>`}
+    ${guest ? '' : `<hr><b>개인정보</b>
+      <div class="settingRow"><div class="grow">사용자 검색에 내 계정 표시<small>끄면 다른 사람이 이름이나 아이디로 검색해도 나오지 않습니다. 정확한 아이디나 QR 코드로는 계속 친구 추가할 수 있습니다</small></div><button class="switch ${me.searchable !== false ? 'on' : ''}" id="mSearchable"></button></div>`}
     ${s ? `<hr><b>PC 앱</b>
       <div class="settingRow"><div class="grow">Windows 시작 시 자동 실행<small>트레이에서 대기하며 전화와 메시지를 받습니다</small></div><button class="switch ${s.autoStart ? 'on' : ''}" data-k="autoStart"></button></div>
       <div class="settingRow"><div class="grow">창을 닫으면 트레이로<small>끄면 창을 닫을 때 앱이 종료됩니다</small></div><button class="switch ${s.closeToTray ? 'on' : ''}" data-k="closeToTray"></button></div>
@@ -1091,7 +1158,15 @@ async function settingsDialog() {
       if (nb) nb.onclick = run(async () => { const { user } = await api('POST', '/api/me', { name: root.querySelector('#mName').value.trim() }); S.me.name = user.name; renderMe(); toast('이름을 바꿨습니다'); close(null); });
       const pb = root.querySelector('#mSavePw');
       if (pb) pb.onclick = run(async () => { await api('POST', '/api/me/password', { currentPassword: root.querySelector('#mPw0').value, newPassword: root.querySelector('#mPw1').value }); toast('비밀번호를 바꿨습니다'); close(null); });
-      root.querySelectorAll('.switch').forEach((sw) => (sw.onclick = run(async () => {
+      const ss = root.querySelector('#mSearchable');
+      if (ss) ss.onclick = run(async () => {
+        const on = !ss.classList.contains('on');
+        const { user } = await api('POST', '/api/me', { searchable: on });
+        S.me.searchable = user.searchable;
+        ss.classList.toggle('on', user.searchable);
+        toast(user.searchable ? '이제 사용자 검색에 내 계정이 나옵니다' : '사용자 검색에 내 계정이 나오지 않습니다');
+      });
+      root.querySelectorAll('.switch[data-k]').forEach((sw) => (sw.onclick = run(async () => {
         const on = !sw.classList.contains('on');
         await bridge.setSetting(sw.dataset.k, on);
         sw.classList.toggle('on', on);

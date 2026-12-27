@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
@@ -29,6 +30,8 @@ import androidx.compose.material.icons.filled.PersonAdd
 import androidx.compose.material.icons.filled.PersonRemove
 import androidx.compose.material.icons.filled.QrCode
 import androidx.compose.material.icons.filled.QrCodeScanner
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.VideoCall
 import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Checkbox
@@ -49,6 +52,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
@@ -69,7 +73,10 @@ import com.example.videocall.auth.Session
 import com.example.videocall.chat.ChatRepository
 import com.example.videocall.model.Contact
 import com.example.videocall.model.Room
+import com.example.videocall.model.UserResult
 import com.example.videocall.signaling.ConnectionState
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -85,15 +92,26 @@ fun HomeScreen(
     onProfile: () -> Unit,
     onMyQr: () -> Unit,
     onScanQr: () -> Unit,
+    /** 회의방에서 영상 회의 시작 */
+    onStartMeeting: (Room) -> Unit,
+    /** 선택한 탭 (0 친구, 1 대화, 2 회의). 대화방에 들어갔다 돌아와도 유지되도록 바깥에서 받는다 */
+    tabState: MutableState<Int>,
     /** 알림 설정 안내 (앱이 꺼져 있을 때 전화를 못 받는 경우) */
     notice: String? = null,
     onNotice: (() -> Unit)? = null,
 ) {
-    var tab by rememberSaveable { mutableStateOf(1) }
+    var tab by tabState
     var showAdd by remember { mutableStateOf(false) }
     val contacts by chat.contacts.collectAsStateWithLifecycle()
-    val rooms by chat.rooms.collectAsStateWithLifecycle()
-    val totalUnread = rooms.sumOf { it.unread }
+    val allRooms by chat.rooms.collectAsStateWithLifecycle()
+    // 회의방은 회의 탭에, 나머지는 대화 탭에 보여 준다
+    val rooms = remember(allRooms) { allRooms.filterNot { it.meeting } }
+    val meetings = remember(allRooms) { allRooms.filter { it.meeting } }
+    val chatUnread = rooms.sumOf { it.unread }
+    val meetingUnread = meetings.sumOf { it.unread }
+    var showNewMeeting by remember { mutableStateOf(false) }
+    var showJoinMeeting by remember { mutableStateOf(false) }
+    var createdMeeting by remember { mutableStateOf<Room?>(null) }
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
 
@@ -135,7 +153,7 @@ fun HomeScreen(
                 TopAppBar(
                     title = {
                         Column(Modifier.clickable(onClick = onProfile)) {
-                            Text(if (tab == 0) "친구" else "대화")
+                            Text(when (tab) { 0 -> "친구"; 1 -> "대화"; else -> "회의" })
                             Text("${session.name} @${session.userId}", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                     },
@@ -162,15 +180,26 @@ fun HomeScreen(
                     icon = {
                         Box {
                             Icon(Icons.AutoMirrored.Filled.Chat, null)
-                            if (totalUnread > 0) Box(Modifier.align(Alignment.TopEnd).padding(start = 14.dp)) { UnreadBadge(totalUnread) }
+                            if (chatUnread > 0) Box(Modifier.align(Alignment.TopEnd).padding(start = 14.dp)) { UnreadBadge(chatUnread) }
                         }
                     },
                     label = { Text("대화") },
                 )
+                NavigationBarItem(
+                    selected = tab == 2, onClick = { stopEditing(); tab = 2 },
+                    icon = {
+                        Box {
+                            Icon(Icons.Default.VideoCall, null)
+                            if (meetingUnread > 0) Box(Modifier.align(Alignment.TopEnd).padding(start = 14.dp)) { UnreadBadge(meetingUnread) }
+                        }
+                    },
+                    label = { Text("회의") },
+                )
             }
         },
         floatingActionButton = {
-            if (!editing) {
+            // 회의 탭은 목록 위의 "새 회의" 버튼을 쓴다
+            if (!editing && tab != 2) {
                 FloatingActionButton(onClick = { if (tab == 0) showAdd = true else onNewGroup() }) {
                     Icon(if (tab == 0) Icons.Default.PersonAdd else Icons.Default.GroupAdd, if (tab == 0) "친구 추가" else "단체방 만들기")
                 }
@@ -201,8 +230,15 @@ fun HomeScreen(
                     },
                     onCall = onCallContact,
                 )
-            } else {
+            } else if (tab == 1) {
                 RoomsTab(rooms = rooms, onOpen = onOpenRoom)
+            } else {
+                MeetingsTab(
+                    meetings = meetings,
+                    onNewMeeting = { showNewMeeting = true },
+                    onJoinByLink = { showJoinMeeting = true },
+                    onOpen = onOpenRoom,
+                )
             }
         }
     }
@@ -210,12 +246,47 @@ fun HomeScreen(
     if (showAdd) {
         AddContactDialog(
             onDismiss = { showAdd = false },
+            onSearch = { chat.searchUsers(it) },
+            onAddUser = { id ->
+                val c = chat.addContact(id)
+                Toast.makeText(context, "${c.displayName}님을 친구로 추가했습니다", Toast.LENGTH_SHORT).show()
+            },
             onAdd = { id ->
                 chat.addContact(id)
                 showAdd = false
                 Toast.makeText(context, "친구를 추가했습니다", Toast.LENGTH_SHORT).show()
             },
             onScanQr = { showAdd = false; onScanQr() },
+        )
+    }
+
+    if (showNewMeeting) {
+        NewMeetingDialog(
+            myName = session.name,
+            onDismiss = { showNewMeeting = false },
+            onCreate = { name ->
+                createdMeeting = chat.createMeeting(name)
+                showNewMeeting = false
+            },
+        )
+    }
+
+    createdMeeting?.let { room ->
+        MeetingCreatedDialog(
+            room = room,
+            onStart = { createdMeeting = null; onStartMeeting(chat.room(room.id) ?: room) },
+            onOpen = { createdMeeting = null; onOpenRoom(room.id) },
+        )
+    }
+
+    if (showJoinMeeting) {
+        JoinMeetingDialog(
+            onDismiss = { showJoinMeeting = false },
+            onJoin = { code ->
+                val room = chat.joinByCode(code)
+                showJoinMeeting = false
+                onOpenRoom(room.id)
+            },
         )
     }
 
@@ -460,24 +531,101 @@ private fun EmptyText(text: String) {
 }
 
 @Composable
-private fun AddContactDialog(onDismiss: () -> Unit, onAdd: suspend (String) -> Unit, onScanQr: () -> Unit) {
-    var id by remember { mutableStateOf("") }
+private fun AddContactDialog(
+    onDismiss: () -> Unit,
+    onSearch: suspend (String) -> List<UserResult>,
+    /** 검색 결과에서 추가 (대화상자는 열린 채로 둔다) */
+    onAddUser: suspend (String) -> Unit,
+    /** 입력한 아이디로 추가 (추가하면 대화상자를 닫는다) */
+    onAdd: suspend (String) -> Unit,
+    onScanQr: () -> Unit,
+) {
+    var query by remember { mutableStateOf("") }
+    var results by remember { mutableStateOf<List<UserResult>?>(null) }
+    var searching by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
+    val added = remember { mutableStateListOf<String>() }
     val scope = rememberCoroutineScope()
+    val q = query.trim()
+    // 입력이 멈추면 검색 (입력이 바뀌면 이전 검색은 취소된다)
+    LaunchedEffect(q) {
+        if (q.length < 2) {
+            results = null
+            searching = false
+            return@LaunchedEffect
+        }
+        searching = true
+        delay(300)
+        try {
+            results = onSearch(q)
+            error = null
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            error = e.message
+        } finally {
+            searching = false
+        }
+    }
+    val idCandidate = q.lowercase()
+    val idValid = idCandidate.length in 4..20 && idCandidate.all { it in 'a'..'z' || it in '0'..'9' || it == '_' }
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("친구 추가") },
         text = {
             Column {
                 OutlinedTextField(
-                    value = id,
-                    onValueChange = { id = it.lowercase().filter { c -> c.isLetterOrDigit() || c == '_' }.take(20); error = null },
-                    label = { Text("친구 아이디") },
+                    value = query,
+                    onValueChange = { query = it.take(40); error = null },
+                    label = { Text("아이디 또는 이름으로 검색") },
+                    leadingIcon = { Icon(Icons.Default.Search, null) },
                     singleLine = true,
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Ascii),
                     modifier = Modifier.fillMaxWidth(),
                 )
+                Spacer(Modifier.height(8.dp))
+                val list = results
+                when {
+                    q.length < 2 -> Text(
+                        "두 글자 이상 입력하면 사용자를 찾습니다. 검색을 꺼 둔 사용자는 정확한 아이디나 QR 코드로 추가하세요.",
+                        fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    list == null -> Text(if (searching) "찾는 중..." else "", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    list.isEmpty() -> Text(
+                        "'$q'에 맞는 사용자가 없습니다." + if (idValid) " 정확한 아이디라면 [아이디로 추가]를 누르세요." else "",
+                        fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    else -> LazyColumn(Modifier.fillMaxWidth().heightIn(max = 280.dp)) {
+                        items(list, key = { it.id }) { u ->
+                            val isFriend = u.contact || u.id in added
+                            Row(Modifier.fillMaxWidth().padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                                Avatar(u.name, 36.dp)
+                                Spacer(Modifier.width(10.dp))
+                                Column(Modifier.weight(1f)) {
+                                    Text(u.name, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    Text("@${u.id}", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+                                if (isFriend) {
+                                    Text("친구", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(horizontal = 12.dp))
+                                } else {
+                                    TextButton(enabled = !busy, onClick = {
+                                        busy = true
+                                        scope.launch {
+                                            try {
+                                                onAddUser(u.id)
+                                                added.add(u.id)
+                                            } catch (e: Exception) {
+                                                error = e.message
+                                            } finally {
+                                                busy = false
+                                            }
+                                        }
+                                    }) { Text("추가") }
+                                }
+                            }
+                        }
+                    }
+                }
                 error?.let {
                     Spacer(Modifier.height(8.dp))
                     Text(it, color = MaterialTheme.colorScheme.error)
@@ -492,12 +640,12 @@ private fun AddContactDialog(onDismiss: () -> Unit, onAdd: suspend (String) -> U
         },
         confirmButton = {
             TextButton(
-                enabled = id.length >= 4 && !busy,
+                enabled = idValid && !busy,
                 onClick = {
                     busy = true
                     scope.launch {
                         try {
-                            onAdd(id)
+                            onAdd(idCandidate)
                         } catch (e: Exception) {
                             error = e.message
                         } finally {
@@ -505,8 +653,8 @@ private fun AddContactDialog(onDismiss: () -> Unit, onAdd: suspend (String) -> U
                         }
                     }
                 },
-            ) { Text("추가") }
+            ) { Text("아이디로 추가") }
         },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("취소") } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("닫기") } },
     )
 }
