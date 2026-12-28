@@ -31,6 +31,8 @@ const S = {
   peers: new Map(),
   pendingCode: null, // 회의 링크 코드 (로그인 후 들어갈 방)
   authMode: 'login',
+  sso: { enabled: false }, // 서버의 Begent 계정(SSO) 설정 (/api/auth/config)
+  link: null, // 처음 들어온 Begent 계정: {linkToken, profile}
 };
 window.S = S; // 디버깅용
 
@@ -53,7 +55,7 @@ async function api(method, url, body) {
     const e = new Error(data.message || `요청 실패 (${res.status})`);
     e.code = data.error;
     e.status = res.status;
-    if (res.status === 401 && S.token && !url.startsWith('/api/login') && !url.startsWith('/api/signup')) onAuthFailed();
+    if (res.status === 401 && S.token && !/^\/api\/(login|signup|auth\/)/.test(url)) onAuthFailed();
     throw e;
   }
   return data;
@@ -184,7 +186,7 @@ async function copyText(text) {
 // 화면 전환: 로그인 / 회의 참여 / 메인
 // ====================================================================
 function showScreen(name) {
-  for (const id of ['auth', 'join', 'app']) show(id, id === name);
+  for (const id of ['auth', 'join', 'link', 'app']) show(id, id === name);
 }
 
 function setAuthMode(mode) {
@@ -221,11 +223,72 @@ function setToken(token) {
   else localStorage.removeItem('token');
 }
 
-function showAuth() {
+function showAuth(message = '') {
   showScreen('auth');
+  show('ssoBox', S.sso.enabled);
+  show('localBox', !S.sso.enabled);
+  $('authMsg').textContent = message;
   show('authBackToJoin', !!S.pendingCode);
-  setTimeout(() => $('authId').focus(), 0);
+  setTimeout(() => (S.sso.enabled ? $('ssoLoginBtn') : $('authId')).focus(), 0);
 }
+
+// ---- Begent 계정(SSO) 로그인 ----
+// 웹/PC 앱: /auth/sso/start → SSO 로그인 화면 → /auth/sso/callback → 돌아온 페이지의 #sso=<1회용 코드> 로 토큰을 받는다
+$('ssoLoginBtn').onclick = () => {
+  // 예전 PC 앱은 다른 사이트로 이동하면 브라우저로 열어 버려서 로그인을 마칠 수 없다
+  if (bridge && !bridge.ssoInApp) {
+    $('authMsg').textContent = 'PC 앱을 새 버전으로 업데이트해야 로그인할 수 있습니다. Begent Store 에서 영상통화 PC 앱을 다시 받아 설치하세요';
+    return;
+  }
+  const back = S.pendingCode ? `/m/${S.pendingCode}` : '/';
+  location.href = `/auth/sso/start?return=${encodeURIComponent(back)}`;
+};
+
+/** SSO 로그인 결과 처리: 바로 로그인되거나, 처음이면 계정 연결 화면 */
+function onSsoResult(data) {
+  if (data.token) {
+    S.link = null;
+    setToken(data.token);
+    showScreen('app');
+    setConn('서버에 연결하는 중...', false);
+    connect();
+    return;
+  }
+  S.link = { linkToken: data.linkToken, profile: data.profile || {} };
+  showLink();
+}
+
+function showLink() {
+  const p = S.link.profile;
+  showScreen('link');
+  $('linkTitle').textContent = p.name ? `${p.name}님, 환영합니다` : '환영합니다';
+  $('linkNewInfo').textContent = p.username ? `아이디 @${p.username} 로 새로 만듭니다 (이미 있으면 숫자가 붙습니다)` : '';
+  $('linkMsg').textContent = '';
+  $('linkId').value = '';
+  $('linkPw').value = '';
+  setTimeout(() => $('linkId').focus(), 0);
+}
+
+async function linkAccount(body, button) {
+  button.disabled = true;
+  $('linkMsg').textContent = '';
+  try {
+    const data = await api('POST', '/api/auth/sso/link', { linkToken: S.link.linkToken, ...body });
+    $('linkPw').value = '';
+    onSsoResult(data);
+  } catch (err) {
+    if (err.code === 'bad_link_token') { S.link = null; showAuth(err.message); return; }
+    $('linkMsg').textContent = err.message;
+  } finally {
+    button.disabled = false;
+  }
+}
+$('linkForm').onsubmit = (e) => {
+  e.preventDefault();
+  linkAccount({ mode: 'existing', userId: $('linkId').value.trim(), password: $('linkPw').value }, $('linkExistingBtn'));
+};
+$('linkNewBtn').onclick = () => linkAccount({ mode: 'new' }, $('linkNewBtn'));
+$('linkCancel').onclick = () => { S.link = null; if (S.pendingCode) showJoin(); else showAuth(); };
 
 async function showJoin() {
   showScreen('join');
@@ -295,10 +358,12 @@ function resetState() {
 }
 
 async function logout() {
-  await api('POST', '/api/logout').catch(() => {});
+  const r = await api('POST', '/api/logout').catch(() => null);
   setToken(null);
   resetState();
-  showAuth();
+  // Begent 계정에서도 로그아웃하고 이 페이지로 돌아온다 (같은 PC 의 다른 사람이 바로 로그인되지 않게)
+  if (r?.ssoLogout) location.href = r.ssoLogout;
+  else showAuth();
 }
 
 // ====================================================================
@@ -1137,8 +1202,10 @@ async function settingsDialog() {
   const html = `
     <div class="row" style="gap:14px">${avatar(S.me.name, { size: 'lg' })}<div><div style="font-size:18px;font-weight:700">${esc(S.me.name)}</div><div class="sub">${guest ? '손님' : '@' + esc(S.me.id)}</div></div></div>
     ${guest ? '' : `<hr><b>이름</b><div class="row"><input id="mName" maxlength="20" value="${esc(S.me.name)}"><button id="mSaveName">저장</button></div>
-    <b>비밀번호 변경</b><input id="mPw0" type="password" placeholder="현재 비밀번호" autocomplete="current-password">
-    <input id="mPw1" type="password" placeholder="새 비밀번호 (8자 이상)" autocomplete="new-password"><div class="row"><span class="sub grow">바꾸면 다른 기기에서는 로그아웃됩니다</span><button id="mSavePw">변경</button></div>`}
+    ${S.sso.enabled
+      ? `<b>Begent 계정</b><div class="row"><span class="sub grow">비밀번호, 이메일 변경과 탈퇴는 Begent 계정에서 합니다</span><a class="btn" href="${esc(S.sso.accountUrl)}" target="_blank" rel="noopener">Begent 계정 관리</a></div>`
+      : `<b>비밀번호 변경</b><input id="mPw0" type="password" placeholder="현재 비밀번호" autocomplete="current-password">
+    <input id="mPw1" type="password" placeholder="새 비밀번호 (8자 이상)" autocomplete="new-password"><div class="row"><span class="sub grow">바꾸면 다른 기기에서는 로그아웃됩니다</span><button id="mSavePw">변경</button></div>`}`}
     ${guest ? '' : `<hr><b>개인정보</b>
       <div class="settingRow"><div class="grow">사용자 검색에 내 계정 표시<small>끄면 다른 사람이 이름이나 아이디로 검색해도 나오지 않습니다. 정확한 아이디나 QR 코드로는 계속 친구 추가할 수 있습니다</small></div><button class="switch ${me.searchable !== false ? 'on' : ''}" id="mSearchable"></button></div>`}
     ${s ? `<hr><b>PC 앱</b>
@@ -1680,14 +1747,29 @@ if (bridge) {
 // ====================================================================
 // 시작
 // ====================================================================
-(function boot() {
+(async function boot() {
   const m = location.pathname.match(/^\/m\/([^/]+)/);
-  if (m) {
-    S.pendingCode = parseCode(decodeURIComponent(m[1]));
-    history.replaceState(null, '', '/');
-  }
+  if (m) S.pendingCode = parseCode(decodeURIComponent(m[1]));
+  // SSO 콜백이 붙여 준 #sso=<1회용 코드> 또는 #sso_error=<메시지>
+  const hash = new URLSearchParams(location.hash.slice(1));
+  const ticket = hash.get('sso');
+  const ssoError = hash.get('sso_error');
+  if (m || location.hash) history.replaceState(null, '', '/');
   setAuthMode('login');
-  if (S.token) {
+  try {
+    S.sso = (await api('GET', '/api/auth/config')).sso || { enabled: false };
+  } catch {
+    S.sso = { enabled: false };
+  }
+  if (ticket && !S.token) {
+    try {
+      onSsoResult(await api('POST', '/api/auth/sso/ticket', { ticket }));
+    } catch (e) {
+      showAuth(e.message);
+    }
+  } else if (ssoError && !S.token) {
+    showAuth(ssoError);
+  } else if (S.token) {
     showScreen('app');
     setConn('서버에 연결하는 중...', false);
     connect();

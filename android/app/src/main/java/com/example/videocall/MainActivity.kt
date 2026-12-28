@@ -52,6 +52,12 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun handleIntent(intent: Intent?) {
+        // Begent 계정 로그인 화면(Custom Tab)에서 돌아옴: videocall://oauth/callback?code&state
+        val data = intent?.data
+        if (intent?.action == Intent.ACTION_VIEW && data?.scheme == "videocall" && data.host == "oauth") {
+            app.auth.onSsoCallback(data)
+            return
+        }
         val action = when (intent?.action) {
             Notifier.ACTION_OPEN_ROOM ->
                 intent.getLongExtra(Notifier.EXTRA_ROOM_ID, -1).takeIf { it >= 0 }?.let { NotificationAction.OpenRoom(it) }

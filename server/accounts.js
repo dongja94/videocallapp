@@ -12,6 +12,8 @@ const SESSION_DAYS = 180;
 const GUEST_SESSION_HOURS = 24;
 /** 손님 아이디 접두사 (회원 가입에는 쓸 수 없다) */
 export const GUEST_PREFIX = 'guest_';
+/** SSO 로 만든 계정의 password_hash. scrypt 형식이 아니라 비밀번호 로그인은 절대 성공하지 않는다 */
+const SSO_PASSWORD = '!sso';
 
 /** 아이디: 영문 소문자/숫자/_ 4~20자 (대문자는 소문자로 변환) */
 export const USER_ID_RE = /^[a-z0-9_]{4,20}$/;
@@ -71,12 +73,24 @@ export class Accounts {
     if (!this.db.prepare('PRAGMA table_info(users)').all().some((c) => c.name === 'searchable')) {
       this.db.exec('ALTER TABLE users ADD COLUMN searchable INTEGER NOT NULL DEFAULT 1');
     }
+    // Begent SSO 사용자 (OIDC sub). 연결된 로컬 계정을 찾는 데 쓴다
+    if (!this.db.prepare('PRAGMA table_info(users)').all().some((c) => c.name === 'sso_sub')) {
+      this.db.exec('ALTER TABLE users ADD COLUMN sso_sub TEXT');
+    }
+    this.db.exec('CREATE UNIQUE INDEX IF NOT EXISTS users_sso_sub ON users(sso_sub) WHERE sso_sub IS NOT NULL');
     this.q = {
       insertUser: this.db.prepare('INSERT INTO users (id, name, password_hash, created_at) VALUES (?, ?, ?, ?)'),
       insertGuest: this.db.prepare(
         'INSERT INTO users (id, name, password_hash, created_at, is_guest) VALUES (?, ?, \'guest\', ?, 1)'
       ),
-      getUser: this.db.prepare('SELECT id, name, password_hash, searchable FROM users WHERE id = ?'),
+      getUser: this.db.prepare('SELECT id, name, password_hash, searchable, sso_sub, is_guest FROM users WHERE id = ?'),
+      getUserBySub: this.db.prepare('SELECT id, name, searchable FROM users WHERE sso_sub = ?'),
+      setSsoSub: this.db.prepare('UPDATE users SET sso_sub = ? WHERE id = ?'),
+      insertSsoUser: this.db.prepare(
+        `INSERT INTO users (id, name, password_hash, created_at, sso_sub) VALUES (?, ?, '${SSO_PASSWORD}', ?, ?)`
+      ),
+      unlinkSso: this.db.prepare(`UPDATE users SET sso_sub = NULL, password_hash = '${SSO_PASSWORD}' WHERE id = ?`),
+      deleteUserSessions: this.db.prepare('DELETE FROM sessions WHERE user_id = ?'),
       insertSession: this.db.prepare('INSERT INTO sessions (token_hash, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)'),
       getSession: this.db.prepare(
         'SELECT u.id, u.name, u.is_guest, u.searchable FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ? AND s.expires_at > ?'
@@ -224,6 +238,74 @@ export class Accounts {
       contains: '%' + like + '%',
       limit,
     }).map((r) => ({ id: r.id, name: r.name }));
+  }
+
+  // ---- Begent SSO ----
+
+  /** SSO 사용자(sub)에 연결된 로컬 계정으로 세션을 만든다. 연결된 계정이 없으면 null */
+  ssoLogin(sub) {
+    const row = this.q.getUserBySub.get(String(sub));
+    if (!row) return null;
+    return this.createSession({ id: row.id, name: row.name, guest: false, searchable: row.searchable !== 0 });
+  }
+
+  /** 기존 아이디/비밀번호 계정을 SSO 사용자에 연결하고 세션을 만든다 */
+  async linkExisting(sub, rawId, password) {
+    const id = Accounts.normalizeId(rawId);
+    const row = USER_ID_RE.test(id) ? this.q.getUser.get(id) : undefined;
+    const ok = await verifyPassword(String(password ?? ''), row && !row.is_guest ? row.password_hash : await this.dummyHash);
+    if (!row || row.is_guest || !ok) {
+      throw new AccountError('bad_credentials', '아이디 또는 비밀번호가 올바르지 않습니다', 401);
+    }
+    if (row.sso_sub && row.sso_sub !== sub) {
+      throw new AccountError('already_linked', '이미 다른 Begent 계정에 연결된 아이디입니다', 409);
+    }
+    if (this.q.getUserBySub.get(sub)) {
+      throw new AccountError('already_linked', '이 Begent 계정은 이미 다른 아이디에 연결되어 있습니다', 409);
+    }
+    this.q.setSsoSub.run(sub, row.id);
+    return this.createSession({ id: row.id, name: row.name, guest: false, searchable: row.searchable !== 0 });
+  }
+
+  /**
+   * SSO 사용자로 새 계정을 만든다. 아이디는 SSO 아이디(preferred_username)를 쓰고, 이미 있으면 _2, _3 … 을 붙인다.
+   * 이름이 앱 규칙에 맞지 않으면 아이디를 이름으로 쓴다.
+   */
+  createSsoUser(sub, preferredUsername, rawName) {
+    if (this.q.getUserBySub.get(sub)) {
+      throw new AccountError('already_linked', '이 Begent 계정은 이미 다른 아이디에 연결되어 있습니다', 409);
+    }
+    let base = Accounts.normalizeId(preferredUsername).replace(/[^a-z0-9_]/g, '');
+    if (!USER_ID_RE.test(base) || base.startsWith(GUEST_PREFIX)) base = 'user';
+    const name0 = typeof rawName === 'string' ? rawName.trim().slice(0, 20).trim() : '';
+    for (let n = 1; n < 1000; n++) {
+      const suffix = n === 1 ? '' : `_${n}`;
+      const id = base.slice(0, 20 - suffix.length) + suffix;
+      if (!USER_ID_RE.test(id) || this.q.getUser.get(id)) continue;
+      const name = DISPLAY_NAME_RE.test(name0) ? name0 : id;
+      try {
+        this.q.insertSsoUser.run(id, name, Date.now(), sub);
+      } catch (e) {
+        if (String(e.message).includes('UNIQUE')) continue;
+        throw e;
+      }
+      return this.createSession({ id, name, guest: false, searchable: true });
+    }
+    throw new AccountError('server_error', '아이디를 만들 수 없습니다. 잠시 후 다시 시도하세요', 500);
+  }
+
+  /** SSO 에서 탈퇴한 사용자: 모든 세션을 지우고 연결을 끊는다 (비밀번호 로그인도 막힘). 로컬 아이디 또는 null */
+  ssoDeleted(sub) {
+    const row = this.q.getUserBySub.get(String(sub));
+    if (!row) return null;
+    this.q.deleteUserSessions.run(row.id);
+    this.q.unlinkSso.run(row.id);
+    return row.id;
+  }
+
+  /** SSO 로 연결된 계정인지 (비밀번호 변경 대신 Begent 계정 관리를 쓴다) */
+  isSsoLinked(userId) {
+    return !!this.q.getUser.get(userId)?.sso_sub;
   }
 
   /** 비밀번호 변경. 현재 세션(token)만 남기고 다른 기기의 로그인 세션은 모두 지운다. */

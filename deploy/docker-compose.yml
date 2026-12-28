@@ -3,6 +3,7 @@
 #  - coturn: TURN 서버 (3478 TCP/UDP, 중계 49160-49200/UDP, 공유기에서 192.168.0.24 로 포워딩)
 # 비밀값은 같은 폴더의 .env 에 둔다:  TURN_SECRET=..., PUBLIC_IP=..., PRIVATE_IP=...
 #   FCM_SERVICE_ACCOUNT_B64=...  (푸시 알림용 Firebase 서비스 계정 키 JSON 을 base64 로. 없으면 푸시 끔)
+#   SSO_CLIENT_ID=videocall, SSO_CLIENT_SECRET=..., SSO_WEBHOOK_SECRET=...  (Begent 계정 로그인. 없으면 아이디/비밀번호 로그인)
 # PUBLIC_IP/PRIVATE_IP 는 update-ip.sh (systemd 타이머 videocall-ip.timer, 5분 주기) 가 자동 갱신한다.
 services:
   videocall:
@@ -15,6 +16,11 @@ services:
       TURN_URLS: "turn:chat.begentgroup.com:3478?transport=udp,turn:chat.begentgroup.com:3478?transport=tcp"
       TURN_SECRET: "${TURN_SECRET:?TURN_SECRET 를 .env 에 설정하세요}"
       FCM_SERVICE_ACCOUNT_B64: "${FCM_SERVICE_ACCOUNT_B64:-}"
+      PUBLIC_URL: "https://chat.begentgroup.com"
+      SSO_ISSUER: "${SSO_ISSUER:-https://sso.begentgroup.com}"
+      SSO_CLIENT_ID: "${SSO_CLIENT_ID:-}"
+      SSO_CLIENT_SECRET: "${SSO_CLIENT_SECRET:-}"
+      SSO_WEBHOOK_SECRET: "${SSO_WEBHOOK_SECRET:-}"
     volumes:
       - videocall-data:/data
     restart: unless-stopped

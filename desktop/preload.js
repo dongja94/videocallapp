@@ -4,6 +4,8 @@
 const { contextBridge, ipcRenderer } = require('electron');
 
 contextBridge.exposeInMainWorld('desktop', {
+  /** Begent 계정(SSO) 로그인 화면을 창 안에서 열 수 있다 (1.0.1 부터) */
+  ssoInApp: true,
   /** 페이지 준비 완료 (대기 중인 링크를 받는다) */
   ready: () => ipcRenderer.send('renderer-ready'),
   showWindow: () => ipcRenderer.send('show-window'),

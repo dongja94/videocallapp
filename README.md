@@ -20,7 +20,8 @@ docker-compose.yml, turnserver.conf, .env.example   TURN 포함 범용 배포 �
 | 서버 | `ssh guest` (Ubuntu 22.04, 사설 IP 192.168.0.24, 공유기에서 80/443 포워딩) |
 | 서비스 | Docker 컨테이너 `videocall` (`/opt/videocall/deploy/docker-compose.yml`), `127.0.0.1:8090`에만 공개 |
 | TURN | Docker 컨테이너 `coturn` (host 네트워크). 3478 TCP/UDP, 중계 49160-49200/UDP. 공유기와 ufw에서 포트 개방 |
-| 비밀값 | `/opt/videocall/deploy/.env` (root만 읽기 가능): `TURN_SECRET`, `PUBLIC_IP`, `PRIVATE_IP`, `FCM_SERVICE_ACCOUNT_B64`(푸시용 Firebase 서비스 계정 키) |
+| 비밀값 | `/opt/videocall/deploy/.env` (root만 읽기 가능): `TURN_SECRET`, `PUBLIC_IP`, `PRIVATE_IP`, `FCM_SERVICE_ACCOUNT_B64`(푸시용 Firebase 서비스 계정 키), `SSO_CLIENT_ID`/`SSO_CLIENT_SECRET`/`SSO_WEBHOOK_SECRET`(Begent 계정 로그인) |
+| 로그인 | Begent 계정(SSO, https://sso.begentgroup.com). client `videocall`, redirect `https://chat.begentgroup.com/auth/sso/callback`(웹/PC)와 `videocall://oauth/callback`(Android), 웹훅 `/auth/sso/webhook` |
 | IP 자동 반영 | systemd 타이머 `videocall-ip.timer`가 5분마다 `update-ip.sh` 실행. 공인 IP나 사설 IP가 바뀌면 `.env`를 갱신하고 coturn을 다시 만듦. coturn이 꺼져 있으면 다시 켬. 로그: `journalctl -t videocall-ip` |
 | nginx | `/etc/nginx/sites-available/chat.begentgroup.com`: 443 TLS 처리 후 8090으로 전달, 80은 https로 리다이렉트 |
 | 인증서 | Let's Encrypt (certbot webroot `/var/www/chat.begentgroup.com`), 자동 갱신 후 nginx reload |
@@ -39,12 +40,18 @@ ssh guest 'cd /opt/videocall/deploy && sudo docker compose up -d --build'
 
 | 메서드 | 경로 | 내용 |
 |---|---|---|
-| POST | `/api/signup` | `{userId, password, name}` → `{token, user}` |
-| POST | `/api/login` | `{userId, password}` → `{token, user}` |
+| GET | `/api/auth/config` | `{sso:{enabled, issuer, clientId, accountUrl, appRedirect}}` 로그인 방식 |
+| GET | `/auth/sso/start?return=` | (웹/PC) Begent 계정 로그인 시작. SSO 를 거쳐 `/auth/sso/callback` → `<return>#sso=<1회용 코드>` 로 돌아옴 |
+| POST | `/api/auth/sso/ticket` | `{ticket}` (웹/PC) 1회용 코드 → `{token, user}` 또는 처음이면 `{needLink, linkToken, profile}` |
+| POST | `/api/auth/sso/exchange` | `{code, code_verifier, redirect_uri}` (Android) SSO 코드 교환. 응답은 ticket 과 같음 |
+| POST | `/api/auth/sso/link` | `{linkToken, mode:'existing', userId, password}` 기존 계정 연결 / `{linkToken, mode:'new'}` 새로 시작 → `{token, user}` |
+| POST | `/auth/sso/webhook` | SSO 웹훅(서명 검증). `user.deleted` 면 그 계정의 로그인을 모두 해제하고 연결을 끊음 |
+| POST | `/api/signup` | `{userId, password, name}` → `{token, user}`. SSO 를 쓰면 410 (Begent 계정으로 가입) |
+| POST | `/api/login` | `{userId, password}` → `{token, user}`. 예전 앱 호환용 (아직 연결하지 않은 계정) |
 | POST | `/api/logout` | 헤더 `Authorization: Bearer <token>` |
 | GET | `/api/me` | → `{user}` |
 | POST | `/api/me` | `{name?, searchable?}` → `{user}` 표시 이름 변경(친구와 대화 상대에게 `profile` 이벤트와 갱신된 방 정보를 보냄), 사용자 검색에 나올지 설정(기본 `true`) |
-| POST | `/api/me/password` | `{currentPassword, newPassword}` 비밀번호 변경. 지금 기기의 로그인만 남기고 다른 기기는 로그아웃 |
+| POST | `/api/me/password` | `{currentPassword, newPassword}` 비밀번호 변경(SSO 미사용 서버용). 지금 기기의 로그인만 남기고 다른 기기는 로그아웃 |
 | GET | `/api/users/search?q=` | 친구 추가용 사용자 검색 → `{users:[{id, name, contact}]}`. 아이디 앞부분이나 이름 일부, 2자 이상, 최대 20명. 손님, 검색을 끈 사용자, 나 자신은 나오지 않음 (검색을 꺼도 정확한 아이디로는 추가 가능) |
 | GET / POST | `/api/contacts` | 친구 목록 `[{id, name, alias, online}]` / `{userId}`로 친구 추가 |
 | POST | `/api/contacts/:id` | `{alias}` 친구 별명 변경(나에게만 보임, 1~20자, 빈 문자열이면 지움). 이름 없는 방은 별명으로 표시되므로 그 친구와 함께 있는 방 정보를 다시 보냄 |
@@ -72,8 +79,13 @@ WebSocket 메시지:
 - 그룹 통화는 새로 들어온 참가자가 이미 있는 참가자 각각에게 offer를 보냅니다. `rtc`는 같은 통화의 참가자끼리만 전달됩니다.
 - 회의방은 통화를 시작해도 벨이 울리지 않고(`call-state`로 "회의 중"만 알림), 참가자가 모두 나갈 때까지 계속됩니다.
 
-- 아이디: 영문 소문자, 숫자, `_` 4~20자. 비밀번호: 8자 이상(scrypt 해시로 저장). 세션 토큰 유효기간은 180일
-- 로그인과 가입 시도는 IP당 10분에 20회로 제한합니다.
+- 로그인은 **Begent 계정(SSO)** 으로 합니다(서버에 `SSO_CLIENT_ID` 가 있을 때). 가입, 비밀번호 변경·찾기, 탈퇴는 Begent 계정 화면에서 합니다.
+  - 처음 들어온 Begent 계정은 "기존 계정 연결"(예전 영상통화 아이디·비밀번호 1회 확인) 또는 "새로 시작"(아이디는 Begent 아이디, 겹치면 `_2` …)을 고릅니다. 이메일이 같다고 자동으로 연결하지 않습니다.
+  - 연결은 `users.sso_sub`(OIDC `sub`)로 합니다. 영상통화 아이디(친구·방이 참조하는 키)는 그대로이고, 앱 안의 표시 이름도 따로 관리합니다.
+  - Begent 계정을 탈퇴하면 웹훅으로 그 계정의 모든 로그인이 풀리고 연결이 끊깁니다(대화 기록은 남음).
+  - `SSO_CLIENT_ID` 가 없으면 예전처럼 아이디/비밀번호로 가입·로그인합니다(로컬 개발, 테스트).
+- 아이디: 영문 소문자, 숫자, `_` 4~20자. 세션 토큰 유효기간은 180일
+- 로그인·가입·계정 연결 시도는 IP당 10분에 20회로 제한합니다.
 - 같은 계정으로 여러 기기(휴대폰, PC 앱, 브라우저)가 동시에 접속할 수 있습니다.
   - 메시지와 벨은 모든 기기로 갑니다. 한 기기에서 전화를 받거나 거절하면 다른 기기의 벨은 멈춥니다. 통화에는 기기 하나만 참가합니다.
   - 휴대폰 푸시: 메시지는 어느 기기에서도 앱을 보고 있지 않을 때만, 전화는 휴대폰 앱이 화면에 떠 있지 않으면 보냅니다(PC와 휴대폰이 함께 울림).
@@ -134,7 +146,7 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 앱은 `https://chat.begentgroup.com`(WebSocket은 `wss://chat.begentgroup.com/ws`)에 접속합니다.
 다른 서버를 쓰려면 `android/app/build.gradle.kts`의 `SERVER_URL`과 `WS_URL`을 바꾸세요.
 
-회원가입이나 로그인을 하면 **친구** 탭과 **대화** 탭이 나옵니다.
+**Begent 계정으로 로그인**을 누르면 로그인 화면(Custom Tab)이 열리고, 로그인하면 앱으로 돌아옵니다. 그러면 **친구**, **대화**, **회의** 탭이 나옵니다. 비밀번호 변경과 탈퇴는 내 프로필 → Begent 계정 관리에서 합니다.
 
 - 친구 탭: 아이디로 친구 추가(+ 버튼). 친구를 누르면 1:1 대화방이 열립니다.
   - 친구를 길게 누르면 편집 창: 별명(나에게만 보이는 이름) 변경, 친구 삭제
@@ -190,7 +202,7 @@ docker compose up -d
 
 ## 기능
 
-- 회원가입과 로그인(아이디/비밀번호), 자동 로그인
+- Begent 계정(SSO) 로그인, 기존 계정 연결, 자동 로그인
 - 친구(주소록): 아이디나 QR 코드로 추가, 별명 지정, 한 명씩 또는 여러 명 삭제, 친구의 접속 상태 표시
 - 대화방: 1:1 방과 단체방(최대 50명), 초대, 나가기, 메시지 저장(최대 2000자), 안 읽은 수, 이전 메시지 페이지 조회
 - 회의방: 링크로 초대, 손님(계정 없이) 참여, 벨 없는 회의 통화, 통화 중 채팅, 화면 공유(웹/PC)

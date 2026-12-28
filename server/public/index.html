@@ -9,20 +9,47 @@
 </head>
 <body>
 
-<!-- 로그인 / 회원가입 -->
+<!-- 로그인: Begent 계정(SSO). 서버에 SSO 가 설정되지 않았으면 예전 아이디/비밀번호 폼 -->
 <section id="auth" class="center hidden">
   <div class="card">
     <img src="/icon.png" alt="" class="logo">
     <h1>영상통화</h1>
-    <div class="seg"><button id="tabLogin" class="on">로그인</button><button id="tabSignup">회원가입</button></div>
-    <form id="authForm" autocomplete="on">
-      <input id="authId" placeholder="아이디" maxlength="20" autocomplete="username" required>
-      <input id="authPw" type="password" placeholder="비밀번호 (8자 이상)" autocomplete="current-password" required>
-      <input id="authName" class="hidden" placeholder="이름 (친구에게 보이는 이름)" maxlength="20">
-      <button type="submit" id="authSubmit" class="primary">로그인</button>
-    </form>
+    <div id="ssoBox" class="hidden">
+      <button id="ssoLoginBtn" class="primary wide">Begent 계정으로 로그인</button>
+      <div class="sub small">계정이 없으면 로그인 화면에서 가입할 수 있습니다</div>
+    </div>
+    <div id="localBox" class="hidden">
+      <div class="seg"><button id="tabLogin" class="on">로그인</button><button id="tabSignup">회원가입</button></div>
+      <form id="authForm" autocomplete="on">
+        <input id="authId" placeholder="아이디" maxlength="20" autocomplete="username" required>
+        <input id="authPw" type="password" placeholder="비밀번호 (8자 이상)" autocomplete="current-password" required>
+        <input id="authName" class="hidden" placeholder="이름 (친구에게 보이는 이름)" maxlength="20">
+        <button type="submit" id="authSubmit" class="primary">로그인</button>
+      </form>
+    </div>
     <div id="authMsg" class="error"></div>
     <button id="authBackToJoin" class="link hidden">← 회의 참여 화면으로</button>
+  </div>
+</section>
+
+<!-- 처음 들어온 Begent 계정: 기존 영상통화 계정 연결 또는 새로 시작 -->
+<section id="link" class="center hidden">
+  <div class="card">
+    <img src="/icon.png" alt="" class="logo">
+    <h1 id="linkTitle">환영합니다</h1>
+    <div class="sub">영상통화를 예전에 쓰셨나요?</div>
+    <form id="linkForm" autocomplete="on">
+      <b class="small">기존 계정 연결</b>
+      <input id="linkId" placeholder="예전 아이디" maxlength="20" autocomplete="username" required>
+      <input id="linkPw" type="password" placeholder="예전 비밀번호" autocomplete="current-password" required>
+      <button type="submit" id="linkExistingBtn">기존 계정 연결</button>
+      <div class="sub small">친구와 대화 내용이 그대로 이어집니다. 한 번만 확인합니다</div>
+    </form>
+    <div class="divider"><span>처음이라면</span></div>
+    <button id="linkNewBtn" class="primary">새로 시작하기</button>
+    <div id="linkNewInfo" class="sub small"></div>
+    <div id="linkMsg" class="error"></div>
+    <button id="linkCancel" class="link">취소</button>
   </div>
 </section>
 

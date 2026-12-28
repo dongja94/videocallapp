@@ -1,13 +1,14 @@
 import http from 'node:http';
 import path from 'node:path';
 import { readFile } from 'node:fs/promises';
-import { createHmac, randomUUID } from 'node:crypto';
+import { createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { WebSocketServer } from 'ws';
 import { Accounts, AccountError } from './accounts.js';
 import { ChatStore, ChatError } from './chat.js';
 import { CallHub } from './calls.js';
 import { PushService, loadServiceAccount } from './push.js';
+import * as sso from './sso.js';
 
 // ---------------------------------------------------------------------------
 // 설정 (환경변수)
@@ -20,6 +21,9 @@ import { PushService, loadServiceAccount } from './push.js';
 //   TURN_USERNAME / TURN_PASSWORD   TURN_SECRET 대신 고정 계정을 쓸 때
 //   TURN_TTL       임시 자격증명 유효시간(초, 기본 86400)
 //   FCM_SERVICE_ACCOUNT_B64 / FCM_SERVICE_ACCOUNT_FILE   푸시 알림용 Firebase 서비스 계정 키 (없으면 푸시 끔)
+//   PUBLIC_URL     외부에서 접속하는 주소 (SSO redirect_uri 에 씀, 기본 http://localhost:<PORT>)
+//   SSO_ISSUER / SSO_CLIENT_ID / SSO_CLIENT_SECRET / SSO_WEBHOOK_SECRET   Begent 계정(SSO) 로그인 (sso.js 참고).
+//                  SSO_CLIENT_ID 가 없으면 예전처럼 아이디/비밀번호로 가입·로그인한다
 //   PUSH_TEST      1 이면 푸시를 실제로 보내지 않고 기록만 한다 (GET /test/pushes, 테스트 전용)
 // ---------------------------------------------------------------------------
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
@@ -32,6 +36,11 @@ const TURN_SECRET = process.env.TURN_SECRET || '';
 const TURN_USERNAME = process.env.TURN_USERNAME || '';
 const TURN_PASSWORD = process.env.TURN_PASSWORD || '';
 const TURN_TTL = Number(process.env.TURN_TTL) || 86400;
+const PUBLIC_URL = (process.env.PUBLIC_URL || `http://localhost:${PORT}`).replace(/\/+$/, '');
+/** 웹/PC 앱의 SSO 콜백 주소 (SSO 에 등록한 값과 정확히 같아야 함) */
+const SSO_REDIRECT = `${PUBLIC_URL}/auth/sso/callback`;
+/** Android 앱의 SSO 콜백 (커스텀 스킴). 앱이 code 를 받아 /api/auth/sso/exchange 로 보낸다 */
+const SSO_APP_REDIRECTS = ['videocall://oauth/callback'];
 const PUBLIC_DIR = path.join(ROOT, 'public');
 /** 웹 클라이언트 정적 파일 (경로 -> public/ 안의 파일) */
 const STATIC_FILES = { 'app.js': 'app.js', 'app.css': 'app.css', 'icon.png': 'icon.png', 'favicon.ico': 'icon.png' };
@@ -291,11 +300,125 @@ setInterval(() => {
 }, WINDOW_MS).unref();
 
 // ---------------------------------------------------------------------------
+// Begent 계정(SSO) 로그인 결과 보관
+//   ticket:    웹 콜백 → 웹 페이지로 넘기는 1회용 코드 (2분). 토큰을 URL 에 싣지 않기 위해 쓴다
+//   linkToken: 처음 들어온 SSO 사용자가 "기존 계정 연결 / 새로 시작" 을 고르는 동안 SSO 정보를 서버에 보관 (10분)
+// 둘 다 서버 메모리에만 있고, 클라이언트가 보낸 sub 는 믿지 않는다
+// ---------------------------------------------------------------------------
+const ssoTickets = new Map(); // ticket -> {claims, exp}
+const ssoPending = new Map(); // linkToken -> {claims, exp}
+setInterval(() => {
+  const now = Date.now();
+  for (const m of [ssoTickets, ssoPending]) for (const [k, v] of m) if (v.exp < now) m.delete(k);
+}, 60_000).unref();
+
+function takeOnce(map, key) {
+  const v = typeof key === 'string' ? map.get(key) : undefined;
+  if (!v) return null;
+  map.delete(key);
+  return v.exp >= Date.now() ? v : null;
+}
+
+/** 검증된 SSO 클레임 → 연결된 계정이면 {token, user}, 처음이면 {needLink, linkToken, profile} */
+function ssoResult(claims) {
+  const session = accounts.ssoLogin(claims.sub);
+  if (session) {
+    log(`SSO 로그인: ${session.user.id}`);
+    return session;
+  }
+  const linkToken = randomBytes(24).toString('base64url');
+  ssoPending.set(linkToken, { claims, exp: Date.now() + 10 * 60_000 });
+  return {
+    needLink: true,
+    linkToken,
+    profile: { name: claims.name || '', username: claims.preferred_username || '' },
+  };
+}
+
+function parseCookies(req) {
+  const out = {};
+  for (const part of String(req.headers.cookie || '').split(';')) {
+    const i = part.indexOf('=');
+    if (i > 0) out[part.slice(0, i).trim()] = decodeURIComponent(part.slice(i + 1).trim());
+  }
+  return out;
+}
+
+const SECURE_COOKIE = PUBLIC_URL.startsWith('https:') ? '; Secure' : '';
+
+function readRaw(req, limit = 64 * 1024) {
+  return new Promise((resolve, reject) => {
+    let size = 0;
+    const chunks = [];
+    req.on('data', (c) => {
+      size += c.length;
+      if (size > limit) { reject(new HttpError('too_large', '요청이 너무 큽니다', 413)); req.destroy(); return; }
+      chunks.push(c);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+    req.on('error', reject);
+  });
+}
+
+/** /auth/sso/* (웹 페이지 이동과 웹훅) */
+async function handleSso(req, res, url, query) {
+  const redirect = (location, cookie) => {
+    res.writeHead(302, { location, 'cache-control': 'no-store', ...(cookie ? { 'set-cookie': cookie } : {}) });
+    res.end();
+  };
+  if (!sso.enabled) return json(res, 404, { error: 'sso_disabled', message: 'SSO 로그인이 설정되지 않았습니다' });
+
+  if (req.method === 'GET' && url === '/auth/sso/start') {
+    const { url: to, txCookie } = sso.startLogin({ redirectUri: SSO_REDIRECT, returnTo: query.get('return') || '/' });
+    return redirect(to, `sso_tx=${txCookie}; HttpOnly; SameSite=Lax; Path=/auth/sso; Max-Age=600${SECURE_COOKIE}`);
+  }
+  if (req.method === 'GET' && url === '/auth/sso/callback') {
+    const clear = `sso_tx=; HttpOnly; SameSite=Lax; Path=/auth/sso; Max-Age=0${SECURE_COOKIE}`;
+    try {
+      const { claims, returnTo } = await sso.finishLogin({ query, txCookie: parseCookies(req).sso_tx, redirectUri: SSO_REDIRECT });
+      const ticket = randomBytes(24).toString('base64url');
+      ssoTickets.set(ticket, { claims, exp: Date.now() + 2 * 60_000 });
+      return redirect(`${returnTo}#sso=${ticket}`, clear);
+    } catch (e) {
+      log('SSO 콜백 실패:', e.message);
+      return redirect(`${sso.safePath(e.returnTo)}#sso_error=${encodeURIComponent(e.message)}`, clear);
+    }
+  }
+  if (req.method === 'POST' && url === '/auth/sso/webhook') {
+    let ev;
+    try {
+      ev = sso.verifyWebhook(await readRaw(req), req.headers['x-sso-signature']);
+    } catch {
+      res.writeHead(401);
+      return res.end();
+    }
+    const sub = ev?.data?.sub;
+    if (ev.type === 'user.deleted' && sub) {
+      const userId = accounts.ssoDeleted(sub);
+      if (userId) {
+        log(`SSO 탈퇴: ${userId} 의 로그인을 모두 해제`);
+        closeConns(userId, () => true, 4001, 'sso account deleted');
+      }
+    }
+    // user.updated: 이름은 앱 안에서 따로 정하므로 바꾸지 않는다. user.logout: 여러 기기 로그인을 유지하려고 무시
+    res.writeHead(200);
+    return res.end();
+  }
+  res.writeHead(404);
+  res.end('not found');
+}
+
+// ---------------------------------------------------------------------------
 // HTTP REST API  (인증: Authorization: Bearer <token>)
 //
-//   POST   /api/signup                 {userId, password, name}  -> {token, user}
-//   POST   /api/login                  {userId, password}        -> {token, user}
-//   POST   /api/logout
+//   GET    /api/auth/config            -> {sso:{enabled, issuer, clientId, accountUrl, appRedirect}}
+//   POST   /api/auth/sso/ticket        {ticket}  웹 콜백(/auth/sso/callback)이 넘긴 1회용 코드
+//   POST   /api/auth/sso/exchange      {code, code_verifier, redirect_uri}  Android 앱 (커스텀 스킴 콜백)
+//          둘 다 -> {token, user}  또는 처음 들어온 Begent 계정이면 {needLink:true, linkToken, profile:{name, username}}
+//   POST   /api/auth/sso/link          {linkToken, mode:'existing', userId, password} | {linkToken, mode:'new'} -> {token, user}
+//   POST   /api/signup                 {userId, password, name}  -> {token, user}   (SSO 를 쓰면 막힘)
+//   POST   /api/login                  {userId, password}        -> {token, user}   (예전 앱 호환용)
+//   POST   /api/logout                 -> {ok, ssoLogout?}  웹은 ssoLogout 으로 이동해 Begent 계정에서도 로그아웃
 //   GET    /api/me                     -> {user}
 //   POST   /api/me                     {name?, searchable?} -> {user}    표시 이름 변경, 사용자 검색에 나올지 설정
 //   GET    /api/users/search?q=        -> {users:[{id,name,contact}]}  아이디 앞부분/이름 일부로 검색 (2자 이상, 최대 20명)
@@ -377,7 +500,61 @@ async function handleApi(req, res, url, query) {
   const method = req.method;
   let m;
   try {
+    // ---- Begent 계정(SSO) ----
+    if (method === 'GET' && url === '/api/auth/config') {
+      return json(res, 200, {
+        sso: sso.enabled
+          ? { enabled: true, issuer: sso.ISSUER, clientId: sso.CLIENT_ID, accountUrl: sso.accountUrl, appRedirect: SSO_APP_REDIRECTS[0] }
+          : { enabled: false },
+      });
+    }
+    if (method === 'POST' && url.startsWith('/api/auth/sso/')) {
+      if (!sso.enabled) throw new HttpError('sso_disabled', 'SSO 로그인이 설정되지 않았습니다', 404);
+      if (rateLimited(clientIp(req))) {
+        throw new HttpError('rate_limited', '시도 횟수가 너무 많습니다. 잠시 후 다시 시도하세요', 429);
+      }
+      const body = await readJson(req);
+      if (url === '/api/auth/sso/ticket') {
+        const t = takeOnce(ssoTickets, body.ticket);
+        if (!t) throw new HttpError('bad_ticket', '로그인 정보가 만료되었습니다. 다시 로그인하세요', 400);
+        return json(res, 200, ssoResult(t.claims));
+      }
+      if (url === '/api/auth/sso/exchange') {
+        if (!SSO_APP_REDIRECTS.includes(body.redirect_uri)) throw new HttpError('bad_redirect', '허용되지 않은 redirect_uri 입니다', 400);
+        let claims;
+        try {
+          const tokens = await sso.exchangeCode({ code: body.code, redirectUri: body.redirect_uri, codeVerifier: body.code_verifier });
+          claims = await sso.verifyIdToken(tokens.id_token);
+        } catch (e) {
+          log('SSO 교환 실패:', e.message);
+          throw new HttpError('sso_failed', `로그인에 실패했습니다: ${e.message}`, 401);
+        }
+        return json(res, 200, ssoResult(claims));
+      }
+      if (url === '/api/auth/sso/link') {
+        const p = typeof body.linkToken === 'string' ? ssoPending.get(body.linkToken) : undefined;
+        if (!p || p.exp < Date.now()) throw new HttpError('bad_link_token', '시간이 지났습니다. 다시 로그인하세요', 400);
+        const { claims } = p;
+        let result;
+        if (body.mode === 'existing') {
+          result = await accounts.linkExisting(claims.sub, body.userId, body.password);
+          log(`SSO 연결(기존 계정): ${result.user.id}`);
+        } else if (body.mode === 'new') {
+          result = accounts.createSsoUser(claims.sub, claims.preferred_username, claims.name);
+          log(`SSO 가입(새 계정): ${result.user.id}`);
+        } else {
+          throw new HttpError('bad_mode', "mode 는 'existing' 또는 'new' 입니다", 400);
+        }
+        ssoPending.delete(body.linkToken);
+        return json(res, 200, result);
+      }
+      throw new HttpError('not_found', '없는 API 입니다', 404);
+    }
+
     // ---- 계정 ----
+    if (method === 'POST' && url === '/api/signup' && sso.enabled) {
+      throw new HttpError('signup_moved', 'Begent 계정으로 가입하세요. 로그인 화면의 "Begent 계정으로 로그인" 에서 가입할 수 있습니다', 410);
+    }
     if (method === 'POST' && (url === '/api/signup' || url === '/api/login')) {
       if (rateLimited(clientIp(req))) {
         throw new HttpError('rate_limited', '시도 횟수가 너무 많습니다. 잠시 후 다시 시도하세요', 429);
@@ -398,7 +575,7 @@ async function handleApi(req, res, url, query) {
         const hash = accounts.sessionHash(token);
         for (const c of [...(clients.get(user.id)?.values() ?? [])]) if (c.sessionHash === hash) c.ws.close(4001, 'logout');
       }
-      return json(res, 200, { ok: true });
+      return json(res, 200, { ok: true, ...(sso.enabled && user && !user.guest ? { ssoLogout: sso.logoutUrl(`${PUBLIC_URL}/`) } : {}) });
     }
 
     // ---- 회의 링크 (로그인 없이) ----
@@ -623,6 +800,10 @@ const server = http.createServer(async (req, res) => {
   const u = new URL(req.url || '/', 'http://localhost');
   const url = u.pathname;
   if (url.startsWith('/api/')) return handleApi(req, res, url, u.searchParams);
+  if (url.startsWith('/auth/sso/')) return handleSso(req, res, url, u.searchParams).catch((e) => {
+    log('SSO 처리 오류', e);
+    if (!res.headersSent) json(res, 500, { error: 'server_error', message: '서버 오류가 발생했습니다' });
+  });
   if (url === '/health') return json(res, 200, { ok: true, online: clients.size, connections: conns.size, push: push.enabled });
   if (PUSH_TEST && url === '/test/pushes') return json(res, 200, { pushes: testPushes.splice(0) });
   // 웹 클라이언트 (브라우저와 PC 앱이 함께 쓴다). /m/<코드> 는 회의 링크
@@ -791,5 +972,6 @@ wss.on('close', () => clearInterval(heartbeat));
 server.listen(PORT, () => {
   log(`서버 실행: http://0.0.0.0:${PORT}  (WebSocket: /ws, DB: ${DB_FILE})`);
   log(`푸시: ${PUSH_TEST ? '테스트 모드 (기록만)' : push.enabled ? `FCM (${push.sa.project_id})` : '미설정 (앱이 꺼져 있으면 전화/메시지를 받을 수 없음)'}`);
+  log(`로그인: ${sso.enabled ? `Begent 계정 (SSO ${sso.ISSUER}, client ${sso.CLIENT_ID}, 콜백 ${SSO_REDIRECT})` : '아이디/비밀번호 (SSO 미설정)'}`);
   log(`TURN: ${TURN_URLS.length ? TURN_URLS.join(', ') : '미설정 (일부 네트워크에서는 통화 연결이 안 될 수 있음)'}`);
 });

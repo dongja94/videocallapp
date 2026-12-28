@@ -14,7 +14,6 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -44,15 +43,13 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.videocall.auth.AuthRepository
 import com.example.videocall.auth.Session
 import kotlinx.coroutines.launch
 
-/** 내 프로필: 이름 변경, 비밀번호 변경, 로그아웃 */
+/** 내 프로필: 이름 변경, Begent 계정 관리(비밀번호·탈퇴), 검색 노출, 로그아웃 */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ProfileScreen(session: Session, auth: AuthRepository, onBack: () -> Unit) {
@@ -64,11 +61,6 @@ fun ProfileScreen(session: Session, auth: AuthRepository, onBack: () -> Unit) {
     var nameBusy by remember { mutableStateOf(false) }
     var nameError by remember { mutableStateOf<String?>(null) }
 
-    var current by rememberSaveable { mutableStateOf("") }
-    var newPassword by rememberSaveable { mutableStateOf("") }
-    var newPassword2 by rememberSaveable { mutableStateOf("") }
-    var pwBusy by remember { mutableStateOf(false) }
-    var pwError by remember { mutableStateOf<String?>(null) }
 
     var confirmLogout by remember { mutableStateOf(false) }
 
@@ -80,8 +72,6 @@ fun ProfileScreen(session: Session, auth: AuthRepository, onBack: () -> Unit) {
     val trimmed = name.trim()
     val nameValid = trimmed.length in 1..20 && trimmed.all { it.isLetterOrDigit() || it in "_. -" }
     val canSaveName = !nameBusy && nameValid && trimmed != session.name
-    val mismatch = newPassword2.isNotEmpty() && newPassword != newPassword2
-    val canChangePw = !pwBusy && current.isNotEmpty() && newPassword.length >= 8 && newPassword == newPassword2
 
     Scaffold(
         topBar = {
@@ -139,38 +129,24 @@ fun ProfileScreen(session: Session, auth: AuthRepository, onBack: () -> Unit) {
 
             HorizontalDivider(Modifier.padding(vertical = 8.dp))
 
-            SectionTitle("비밀번호 변경")
-            PasswordField(current, { current = it; pwError = null }, "현재 비밀번호")
-            PasswordField(newPassword, { newPassword = it; pwError = null }, "새 비밀번호 (8자 이상)")
-            PasswordField(
-                newPassword2, { newPassword2 = it; pwError = null }, "새 비밀번호 확인",
-                error = if (mismatch) "새 비밀번호가 서로 다릅니다" else null,
-            )
-            pwError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+            SectionTitle("Begent 계정")
             Text(
-                "비밀번호를 바꾸면 다른 기기에서는 로그아웃됩니다",
+                "비밀번호, 이메일 변경과 회원 탈퇴는 Begent 계정에서 합니다",
                 fontSize = 13.sp,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
-            Button(
-                enabled = canChangePw,
+            OutlinedButton(
                 onClick = {
-                    pwBusy = true
                     scope.launch {
                         try {
-                            auth.changePassword(current, newPassword)
-                            current = ""; newPassword = ""; newPassword2 = ""
-                            focus.clearFocus()
-                            Toast.makeText(context, "비밀번호를 바꿨습니다", Toast.LENGTH_SHORT).show()
+                            auth.openAccountPage(context)
                         } catch (e: Exception) {
-                            pwError = e.message
-                        } finally {
-                            pwBusy = false
+                            Toast.makeText(context, e.message, Toast.LENGTH_SHORT).show()
                         }
                     }
                 },
                 modifier = Modifier.fillMaxWidth(),
-            ) { Text(if (pwBusy) "변경하는 중..." else "비밀번호 변경") }
+            ) { Text("Begent 계정 관리") }
 
             HorizontalDivider(Modifier.padding(vertical = 8.dp))
 
@@ -232,19 +208,4 @@ fun ProfileScreen(session: Session, auth: AuthRepository, onBack: () -> Unit) {
 @Composable
 private fun SectionTitle(text: String) {
     Text(text, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.primary)
-}
-
-@Composable
-private fun PasswordField(value: String, onChange: (String) -> Unit, label: String, error: String? = null) {
-    OutlinedTextField(
-        value = value,
-        onValueChange = { onChange(it.take(128)) },
-        label = { Text(label) },
-        isError = error != null,
-        supportingText = error?.let { { Text(it) } },
-        singleLine = true,
-        visualTransformation = PasswordVisualTransformation(),
-        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
-        modifier = Modifier.fillMaxWidth(),
-    )
 }

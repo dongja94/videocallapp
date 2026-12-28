@@ -27,7 +27,7 @@ import kotlinx.coroutines.launch
 class VideoCallApp : Application() {
     val prefs by lazy { Prefs(this) }
     val signaling by lazy { SignalingClient(BuildConfig.WS_URL) }
-    val auth by lazy { AuthRepository(BuildConfig.SERVER_URL, prefs, signaling) }
+    val auth by lazy { AuthRepository(BuildConfig.SERVER_URL, prefs, signaling, this) }
     val api by lazy { ApiClient(BuildConfig.SERVER_URL) { auth.session.value?.token } }
     val chat by lazy { ChatRepository(api, signaling) }
     val notifier by lazy { Notifier(this) }

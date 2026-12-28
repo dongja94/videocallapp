@@ -22,8 +22,8 @@ android {
         applicationId = "com.example.videocall"
         minSdk = 26
         targetSdk = 35
-        versionCode = 3
-        versionName = "1.2"
+        versionCode = 4
+        versionName = "1.3"
 
         // 서버 주소 (REST API 와 WebSocket). 테스트 서버로 빌드하려면 -PserverUrl=http://10.0.2.2:8080
         val serverUrl = (findProperty("serverUrl") as String? ?: "https://chat.begentgroup.com").trimEnd('/')
@@ -84,6 +84,9 @@ dependencies {
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     // WebRTC (Google WebRTC 의 Android 빌드)
     implementation("io.getstream:stream-webrtc-android:1.3.8")
+
+    // Begent 계정 로그인 화면 (Custom Tabs)
+    implementation("androidx.browser:browser:1.8.0")
 
     // QR 코드 (내 QR 표시 + 스캔으로 친구 추가)
     implementation("com.journeyapps:zxing-android-embedded:4.3.0")

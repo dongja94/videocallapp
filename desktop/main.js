@@ -8,6 +8,7 @@
 //   - 화면 공유 대상(화면/창) 고르기
 //
 // 다른 서버로 접속:  npm start -- --server=http://localhost:8080   (또는 환경변수 VIDEOCALL_SERVER)
+// 로그인(Begent 계정, SSO) 화면은 창 안에서 연다. 다른 SSO 서버:  --sso=http://localhost:3000  (또는 VIDEOCALL_SSO)
 'use strict';
 
 const { app, BrowserWindow, Tray, Menu, ipcMain, nativeImage, shell, session, desktopCapturer } = require('electron');
@@ -17,6 +18,7 @@ const fs = require('node:fs');
 const DEFAULT_SERVER = 'https://chat.begentgroup.com';
 const SERVER = (process.argv.find((a) => a.startsWith('--server='))?.slice(9) || process.env.VIDEOCALL_SERVER || DEFAULT_SERVER).replace(/\/+$/, '');
 const ORIGIN = new URL(SERVER).origin;
+const SSO_ORIGIN = new URL(process.argv.find((a) => a.startsWith('--sso='))?.slice(6) || process.env.VIDEOCALL_SSO || 'https://sso.begentgroup.com').origin;
 const PROTOCOL = 'videocall';
 const APP_ID = 'com.example.videocall.desktop';
 const START_HIDDEN = process.argv.includes('--hidden');
@@ -168,9 +170,9 @@ function createWindow() {
   });
 
   const wc = win.webContents;
-  // 우리 서버 밖으로는 이동하지 않고, 외부 링크는 기본 브라우저로 연다
+  // 우리 서버와 로그인(SSO) 화면 밖으로는 이동하지 않고, 외부 링크는 기본 브라우저로 연다
   wc.on('will-navigate', (e, url) => {
-    if (isOurs(url) || url.startsWith('file:')) return;
+    if (isOurs(url) || isSso(url) || url.startsWith('file:')) return;
     e.preventDefault();
     if (/^https?:/i.test(url)) shell.openExternal(url);
   });
@@ -204,6 +206,14 @@ function showWindow() {
   if (win.isMinimized()) win.restore();
   win.show();
   win.focus();
+}
+
+function isSso(url) {
+  try {
+    return new URL(url).origin === SSO_ORIGIN;
+  } catch {
+    return false;
+  }
 }
 
 function isOurs(url) {

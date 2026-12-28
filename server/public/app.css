@@ -206,3 +206,9 @@ hr { border: 0; border-top: 1px solid var(--line); margin: 4px 0; width: 100%; }
   .round small { display: none; }
   .msgRow { max-width: 92%; }
 }
+
+/* 로그인 (Begent 계정) */
+#ssoBox { display: flex; flex-direction: column; gap: 8px; margin-top: 10px; }
+button.wide { width: 100%; padding: 12px; font-size: 15px; }
+.small { font-size: 12px; }
+#linkForm b { margin-top: 6px; }
