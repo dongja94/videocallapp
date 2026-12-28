@@ -6,12 +6,13 @@
 //   - 전화가 오면 창을 앞으로 띄우고 작업 표시줄을 깜빡인다. 안 읽은 메시지 수를 배지로 표시
 //   - videocall:// 링크(회의 참여, 친구 추가)로 앱을 연다
 //   - 화면 공유 대상(화면/창) 고르기
+//   - Begent Store 에 새 버전이 올라오면 알림 (12시간마다 확인, 트레이 메뉴에서 직접 확인)
 //
 // 다른 서버로 접속:  npm start -- --server=http://localhost:8080   (또는 환경변수 VIDEOCALL_SERVER)
 // 로그인(Begent 계정, SSO) 화면은 창 안에서 연다. 다른 SSO 서버:  --sso=http://localhost:3000  (또는 VIDEOCALL_SSO)
 'use strict';
 
-const { app, BrowserWindow, Tray, Menu, ipcMain, nativeImage, shell, session, desktopCapturer } = require('electron');
+const { app, BrowserWindow, Tray, Menu, ipcMain, nativeImage, shell, session, desktopCapturer, dialog } = require('electron');
 const path = require('node:path');
 const fs = require('node:fs');
 
@@ -38,7 +39,9 @@ const pendingLinks = [];
 // 설정 (userData/settings.json)
 // ---------------------------------------------------------------------------
 const settingsFile = () => path.join(app.getPath('userData'), 'settings.json');
-const DEFAULT_SETTINGS = { autoStart: true, closeToTray: true, trayNoticeShown: false };
+const DEFAULT_SETTINGS = { autoStart: true, closeToTray: true, trayNoticeShown: false, skippedVersion: '' };
+/** 웹 페이지가 바꿀 수 있는 설정 (켜기/끄기) */
+const USER_SETTINGS = new Set(['autoStart', 'closeToTray']);
 let settings = { ...DEFAULT_SETTINGS };
 
 function loadSettings() {
@@ -88,6 +91,7 @@ if (!app.requestSingleInstanceLock()) {
     createWindow();
     createTray();
     Menu.setApplicationMenu(null);
+    startUpdateCheck();
   });
 
   app.on('before-quit', () => {
@@ -278,6 +282,14 @@ function createTray() {
   tray.setToolTip('영상통화');
   tray.on('click', showWindow);
   tray.on('double-click', showWindow);
+  tray.on('balloon-click', () => {
+    if (!balloonUpdate) return;
+    const latest = balloonUpdate;
+    balloonUpdate = null;
+    showWindow();
+    promptUpdate(latest);
+  });
+  tray.on('balloon-closed', () => { balloonUpdate = null; });
   updateTrayMenu();
 }
 
@@ -301,13 +313,14 @@ function updateTrayMenu() {
         click: (item) => setSetting('closeToTray', item.checked),
       },
       { type: 'separator' },
+      { label: `업데이트 확인 (현재 ${app.getVersion()})`, click: () => checkStoreUpdate({ manual: true }) },
       { label: '종료', click: () => { quitting = true; app.quit(); } },
     ])
   );
 }
 
 function setSetting(key, value) {
-  if (!(key in DEFAULT_SETTINGS) || key === 'trayNoticeShown') return;
+  if (!USER_SETTINGS.has(key)) return;
   settings[key] = !!value;
   saveSettings();
   if (key === 'autoStart') applyAutoStart();
@@ -360,6 +373,79 @@ function setRinging(on) {
     win.setAlwaysOnTop(false);
     win.flashFrame(false);
   }
+}
+
+// ---------------------------------------------------------------------------
+// 업데이트 알림 (Begent Store, 규격: https://store.begentgroup.com/docs/update-api)
+// 스토어에 올릴 때의 버전(store.mjs deploy --version)은 package.json 의 version 과 같게 쓴다.
+// ---------------------------------------------------------------------------
+const STORE = 'https://store.begentgroup.com';
+const STORE_SLUG = 'app-86d374';
+const UPDATE_INTERVAL = 12 * 3600_000;
+let updateBusy = false;
+let balloonUpdate = null;
+
+function startUpdateCheck() {
+  if (!app.isPackaged) return; // 개발 중에는 확인하지 않는다 (트레이 메뉴로는 가능)
+  setTimeout(() => checkStoreUpdate(), 10_000);
+  setInterval(() => checkStoreUpdate(), UPDATE_INTERVAL);
+}
+
+/** 새 버전이 있으면 알린다. 자동 확인의 실패는 조용히 무시하고, manual 이면 결과를 대화상자로 알린다 */
+async function checkStoreUpdate({ manual = false } = {}) {
+  if (updateBusy) return;
+  updateBusy = true;
+  try {
+    const url = `${STORE}/api/v1/apps/${STORE_SLUG}/version?platform=windows&current=${encodeURIComponent(app.getVersion())}`;
+    let j = null;
+    try {
+      const res = await fetch(url, { signal: AbortSignal.timeout(5000) });
+      if (res.ok) j = await res.json();
+    } catch {
+      /* 무시 */
+    }
+    if (!j) {
+      if (manual) await showMessage({ type: 'warning', message: '업데이트를 확인할 수 없습니다.', detail: '인터넷 연결을 확인하고 다시 시도하세요.' });
+      return;
+    }
+    if (!j.update_available || !j.latest) {
+      if (manual) await showMessage({ type: 'info', message: '최신 버전입니다.', detail: `현재 버전 ${app.getVersion()}` });
+      return;
+    }
+    const latest = { version: j.latest.version, notes: j.latest.notes || '', pageUrl: j.latest.page_url || j.page_url };
+    if (!manual && settings.skippedVersion === latest.version) return; // "나중에"를 누른 버전
+    if (!manual && (!win || win.isDestroyed() || !win.isVisible())) {
+      // 트레이에만 있을 때는 창을 띄우지 않고 풍선 알림으로 (누르면 업데이트 안내)
+      balloonUpdate = latest;
+      tray?.displayBalloon({ title: `영상통화 새 버전 ${latest.version}`, content: '눌러서 업데이트하세요.', iconType: 'info' });
+      return;
+    }
+    await promptUpdate(latest);
+  } finally {
+    updateBusy = false;
+  }
+}
+
+async function promptUpdate(latest) {
+  const { response } = await showMessage({
+    type: 'info',
+    buttons: ['업데이트', '나중에'],
+    defaultId: 0,
+    cancelId: 1,
+    message: `새 버전 ${latest.version} 이 있습니다.`,
+    detail: `현재 버전 ${app.getVersion()}${latest.notes ? `\n\n${latest.notes}` : ''}`,
+  });
+  if (response === 0) {
+    shell.openExternal(latest.pageUrl);
+  } else {
+    settings.skippedVersion = latest.version;
+    saveSettings();
+  }
+}
+
+function showMessage(opts) {
+  const options = { title: '영상통화 업데이트', buttons: ['확인'], ...opts };
+  return win && !win.isDestroyed() && win.isVisible() ? dialog.showMessageBox(win, options) : dialog.showMessageBox(options);
 }
 
 // ---------------------------------------------------------------------------

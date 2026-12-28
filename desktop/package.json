@@ -1,7 +1,7 @@
 {
   "name": "videocall-desktop",
   "productName": "VideoCall",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "영상통화 PC 앱 (트레이 상주, 전화/메시지 알림, 회의 링크)",
   "main": "main.js",
   "private": true,

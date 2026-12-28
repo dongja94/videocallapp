@@ -18,6 +18,7 @@ import com.example.videocall.push.IncomingCall
 import com.example.videocall.push.Notifier
 import com.example.videocall.ui.AppRoot
 import com.example.videocall.ui.FriendQr
+import com.example.videocall.update.StoreUpdateDialog
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
@@ -40,6 +41,7 @@ class MainActivity : ComponentActivity() {
             MaterialTheme(colorScheme = darkColorScheme()) {
                 Surface(Modifier.fillMaxSize()) {
                     AppRoot(app)
+                    StoreUpdateDialog()
                 }
             }
         }

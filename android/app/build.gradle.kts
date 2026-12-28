@@ -22,8 +22,8 @@ android {
         applicationId = "com.example.videocall"
         minSdk = 26
         targetSdk = 35
-        versionCode = 4
-        versionName = "1.3"
+        versionCode = 5
+        versionName = "1.4"
 
         // 서버 주소 (REST API 와 WebSocket). 테스트 서버로 빌드하려면 -PserverUrl=http://10.0.2.2:8080
         val serverUrl = (findProperty("serverUrl") as String? ?: "https://chat.begentgroup.com").trimEnd('/')
