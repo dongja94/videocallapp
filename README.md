@@ -15,26 +15,10 @@ docker-compose.yml, turnserver.conf, .env.example   TURN 포함 범용 배포 �
 
 ## 운영 서버: https://chat.begentgroup.com
 
-| 항목 | 내용 |
-|---|---|
-| 서버 | `ssh guest` (Ubuntu 22.04, 사설 IP 192.168.0.24, 공유기에서 80/443 포워딩) |
-| 서비스 | Docker 컨테이너 `videocall` (`/opt/videocall/deploy/docker-compose.yml`), `127.0.0.1:8090`에만 공개 |
-| TURN | Docker 컨테이너 `coturn` (host 네트워크). 3478 TCP/UDP, 중계 49160-49200/UDP. 공유기와 ufw에서 포트 개방 |
-| 비밀값 | `/opt/videocall/deploy/.env` (root만 읽기 가능): `TURN_SECRET`, `PUBLIC_IP`, `PRIVATE_IP`, `FCM_SERVICE_ACCOUNT_B64`(푸시용 Firebase 서비스 계정 키), `SSO_CLIENT_ID`/`SSO_CLIENT_SECRET`/`SSO_WEBHOOK_SECRET`(Begent 계정 로그인) |
-| 로그인 | Begent 계정(SSO, https://sso.begentgroup.com). client `videocall`, redirect `https://chat.begentgroup.com/auth/sso/callback`(웹/PC)와 `videocall://oauth/callback`(Android), 웹훅 `/auth/sso/webhook` |
-| IP 자동 반영 | systemd 타이머 `videocall-ip.timer`가 5분마다 `update-ip.sh` 실행. 공인 IP나 사설 IP가 바뀌면 `.env`를 갱신하고 coturn을 다시 만듦. coturn이 꺼져 있으면 다시 켬. 로그: `journalctl -t videocall-ip` |
-| nginx | `/etc/nginx/sites-available/chat.begentgroup.com`: 443 TLS 처리 후 8090으로 전달, 80은 https로 리다이렉트 |
-| 인증서 | Let's Encrypt (certbot webroot `/var/www/chat.begentgroup.com`), 자동 갱신 후 nginx reload |
-| DB | SQLite, Docker 볼륨 `deploy_videocall-data` 안의 `/data/videocall.db` |
-| 로그 | `sudo docker logs -f videocall`, `sudo docker logs -f coturn` |
-
-서버 코드를 고친 뒤 다시 배포하는 방법:
-
-```bash
-# 로컬(프로젝트 루트)에서
-tar -cz --exclude=node_modules --exclude=data --exclude=test server deploy | ssh guest 'sudo tar -xz -C /opt/videocall'
-ssh guest 'cd /opt/videocall/deploy && sudo docker compose up -d --build'
-```
+- Ubuntu 서버에서 Docker Compose로 실행합니다(`deploy/`). 앞단의 nginx가 TLS(Let's Encrypt)를 처리하고, TURN은 coturn 컨테이너가 맡습니다.
+- 비밀값(`TURN_SECRET`, `FCM_SERVICE_ACCOUNT_B64`, `SSO_CLIENT_SECRET` 등)은 서버의 `deploy/.env`에만 두고 저장소에는 넣지 않습니다.
+- 로그인은 Begent 계정(SSO, https://sso.begentgroup.com)을 씁니다.
+- 공인 IP가 바뀌면 `deploy/update-ip.sh`(systemd 타이머 5분 주기)가 `.env`를 갱신하고 coturn을 다시 만듭니다.
 
 ### API
 
@@ -181,9 +165,9 @@ Firebase Cloud Messaging(FCM)을 씁니다. 서버는 앱이 꺼져 있거나(�
 4. 서버의 `.env`에 base64로 넣고 컨테이너를 다시 만듭니다.
 
 ```bash
-# 키 파일을 서버로 복사(본인만 읽기 가능) -> .env 에 base64 로 저장 -> 임시 파일 삭제 -> 컨테이너 다시 만들기
-ssh guest 'umask 077; cat > /tmp/fcm.json' < service-account.json
-ssh guest 'sudo sh -c "cd /opt/videocall/deploy && sed -i /^FCM_SERVICE_ACCOUNT_B64=/d .env && echo FCM_SERVICE_ACCOUNT_B64=$(base64 -w0 /tmp/fcm.json) >> .env && docker compose up -d videocall"; rm -f /tmp/fcm.json'
+# 서버의 deploy/.env 에 키를 base64 로 넣고 컨테이너를 다시 만든다
+echo "FCM_SERVICE_ACCOUNT_B64=$(base64 -w0 service-account.json)" >> deploy/.env
+docker compose up -d videocall
 curl -s https://chat.begentgroup.com/health     # "push":true 이면 켜짐
 ```
 
@@ -217,12 +201,12 @@ docker compose up -d
 ## 한계 및 다음 단계
 
 - 앱이 꺼져 있을 때 전화/메시지를 받으려면 위의 Firebase 설정이 필요합니다. 사용자가 앱을 강제 종료하면 Android 정책상 다시 열 때까지 푸시를 받지 못합니다.
-- 공인 IP가 바뀌면 최대 5분 안에 자동으로 반영됩니다. 그동안 TURN을 거치던 통화는 끊길 수 있습니다. 서버 사설 IP(192.168.0.24)가 바뀌는 경우도 coturn에는 자동 반영되지만, **공유기 포트포워딩 대상은 직접 바꿔야 합니다.** 공유기에서 서버 IP를 고정 할당해 두는 것을 권장합니다.
+- 공인 IP가 바뀌면 최대 5분 안에 자동으로 반영됩니다. 그동안 TURN을 거치던 통화는 끊길 수 있습니다. 서버 사설 IP가 바뀌는 경우도 coturn에는 자동 반영되지만, **공유기 포트포워딩 대상은 직접 바꿔야 합니다.** 공유기에서 서버 IP를 고정 할당해 두는 것을 권장합니다.
 - TURN 중계 포트가 41개(49160-49200)라서 TURN을 거치는 동시 연결(참가자 쌍)은 약 20개까지입니다. 늘리려면 포트 범위를 넓히세요.
 - 메시 방식이라 참가자가 N명이면 각 기기가 영상을 N-1번 인코딩해서 올려 보냅니다. 영상은 6명 정도가 한계입니다. 더 큰 통화가 필요하면 SFU(mediasoup, LiveKit 등)로 바꿔야 합니다.
 - 회의 통화도 같은 메시 방식이라 영상은 최대 6명, 음성은 8명입니다(회의방 멤버는 50명까지 들어올 수 있지만 통화는 이 인원까지).
 - Android 앱에는 화면 공유가 없습니다. 웹/PC에서 공유한 화면은 Android에서도 보입니다.
-- PC 앱은 Windows용 설치 파일만 만듭니다. 자동 업데이트는 없지만 화면(웹 클라이언트)은 서버에서 받아 오므로 서버 배포만으로 대부분 바뀝니다.
+- PC 앱은 Windows용 설치 파일만 만듭니다. 새 버전이 스토어에 올라오면 알려 주지만 설치는 직접 해야 합니다. 화면(웹 클라이언트)은 서버에서 받아 오므로 서버 배포만으로 대부분 바뀝니다.
 - TURN을 거치는 그룹 통화는 참가자 쌍마다 중계 포트를 쓰므로 TURN 포트 범위를 더 빨리 소모합니다.
 - 사진/파일 전송은 아직 없습니다. 알림에서 바로 답장하는 기능도 없습니다.
 - 백그라운드에서도 통화를 유지하려면 포그라운드 서비스(`microphone|camera` 타입)를 추가해야 합니다.

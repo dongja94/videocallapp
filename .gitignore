@@ -1,4 +1,5 @@
 # secrets
+OPERATIONS.md
 .env
 *.jks
 *.keystore
